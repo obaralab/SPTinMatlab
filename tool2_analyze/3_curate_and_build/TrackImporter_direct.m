@@ -55,6 +55,12 @@ function Tracks = TrackImporter_direct(inputDir, varargin)
 %                  own naming convention if needed.
 %   'Save'       : true (default) — save 'TrackStruct.mat' (-v7.3) in inputDir.
 %   'Verbose'    : true (default).
+%   'ProgressFcn': @(nDone, nFiles, name), called on this MATLAB as each cell finishes.
+%   'Parallel'   : 'auto' (default) | true | false. The cells are independent, so with the Parallel
+%                  Computing Toolbox they are read on parallel workers, several at once (spt_par_map;
+%                  ~4 GB of memory per worker). The struct is the same either way, in file order.
+%                  setpref('SPTinMatlab','parallel',false) turns it off everywhere.
+%   'StatusFcn'  : @(msg), told when the workers are starting (about 20 s the first time).
 %
 % OUTPUT  Tracks : 1 x nFiles struct with fields matching the legacy importer:
 %   file lengths matrix center rawSteps steps MSDdata MSD MSDstdev MSDerror
@@ -72,8 +78,10 @@ p.addParameter('FileSuffix','',             @ischar);
 p.addParameter('Save',      true,           @islogical);
 p.addParameter('Verbose',   true,           @islogical);
 p.addParameter('IncludeFiles',{},            @iscell);   % only import these cell bases ({}=all)
-p.addParameter('ProgressFcn',[]);            % @(i,nFiles,name) called before each cell imports
+p.addParameter('ProgressFcn',[]);            % @(nDone,nFiles,name) called as each cell finishes
 p.addParameter('Calib', struct());           % project-level calibration used where a cell has none
+p.addParameter('Parallel', 'auto');          % 'auto' | true | false: cells on parallel workers (spt_par_map)
+p.addParameter('StatusFcn', []);             % @(msg) for "Starting 9 parallel workers…"
 p.parse(varargin{:});
 opt = p.Results;
 useFrame = strcmpi(opt.TimeUnit,'frame');
@@ -101,207 +109,41 @@ Tracks = struct('file',{},'lengths',{},'matrix',{},'center',{}, ...
     'MSDstdev',{},'CSD',{},'CSDnorm',{},'rawVector',{},'vector',{}, ...
     'intens',{},'allSpots',{},'dist',{});
 
+% One cell per item. Each cell is read and measured on its own, so the cells run on parallel workers
+% when the Parallel Computing Toolbox is there (spt_par_map), one after another otherwise; the result
+% is the same either way, in file order.
+args = cell(1, nFiles);
 for i = 1:nFiles
-    xmlPath = fullfile(xmlFiles(i).folder, xmlFiles(i).name);
-    [~, xmlBase] = fileparts(xmlFiles(i).name);
-    % base name = strip the trailing '_tracks' / '_tracks_filtered' / '_tracks_curated', keeping the
-    % variant so the spots CSV can be paired with the SAME stage of the pipeline (see below).
-    base = regexprep(xmlBase, '_tracks(_filtered|_curated)?$', '');
-    vtok = regexp(xmlBase, '_tracks(_filtered|_curated)?$', 'tokens', 'once');
-    variant = ''; if ~isempty(vtok), variant = vtok{1}; end   % '' | '_filtered' | '_curated'
-    if opt.Verbose
-        fprintf('[%d/%d] %s\n', i, nFiles, xmlFiles(i).name);
+    args{i} = {fullfile(xmlFiles(i).folder, xmlFiles(i).name), inputDir, opt.AttachCSV, useFrame, ...
+               opt.FileSuffix, opt.Calib};
+end
+names = {xmlFiles.name};
+    function done_(d, nn, k)
+        % Runs on THIS MATLAB as each cell finishes (in finishing order, which in parallel is not file order).
+        if opt.Verbose, fprintf('[%d/%d] %s\n', d, nn, names{k}); end
+        if ~isempty(opt.ProgressFcn), try, opt.ProgressFcn(d, nn, names{k}); catch, end, end
     end
-    if ~isempty(opt.ProgressFcn)
-        try, opt.ProgressFcn(i, nFiles, xmlFiles(i).name); catch, end
+po = struct('nOut', 2, 'parallel', opt.Parallel, 'gbPerWorker', 4, 'onError', 'throw', ...
+            'status', opt.StatusFcn, 'progress', @done_);
+if exist('spt_par_map', 'file') == 2
+    res = spt_par_map(@import_cell, args, po);
+else                                              % Tool 1's folder not on the path: one at a time
+    res = cell(1, nFiles);
+    for i = 1:nFiles
+        res{i} = cell(1, 2); [res{i}{:}] = import_cell(args{i}{:}); done_(i, nFiles, i);
     end
-
-    % ---- parse the custom Tracks XML ----
-    [trkCols, frameInt, spotIDs, trackIDs] = parse_tracks_xml(xmlPath, useFrame);
-    % trkCols is a cell array {1 x nTracks}, each an [k x 3] matrix of
-    % [time, x, y] rows already sorted by frame.
-    n = numel(trkCols);
-    if n == 0
-        if opt.Verbose, fprintf('   (no tracks) skipped\n'); end
+end
+for i = 1:nFiles
+    [T, note] = res{i}{:};
+    if ~isempty(note), warning('TrackImporter_direct:paddedSize', '%s', note); end
+    if isempty(T)
+        if opt.Verbose, fprintf('   %s: no tracks, skipped\n', names{i}); end
         continue
     end
-    RealLengths = cellfun(@(c) size(c,1), trkCols);
-    m = max(RealLengths);
-
-    % ---- assemble matrix (m x n x 3), dim3 = (t,x,y); pad with NaN ----
-    matrix = NaN(m, n, 3);
-    for j = 1:n
-        c = trkCols{j};
-        matrix(1:size(c,1), j, :) = reshape(c, size(c,1), 1, 3);
-    end
-
-    % ==== kinematics — offset-loop MSD, O(m^2) time / O(m*n) memory ====
-    % (The legacy version built three [m x n x m] scratch arrays and masked them
-    %  per lag -> O(m^3) time and gigabytes for long tracks. This gives the SAME
-    %  numbers by accumulating each pair's squared displacement into (lag,track)
-    %  bins keyed by integer frame gap.)
-    center = bsxfun(@minus, matrix, matrix(1,:,:));
-
-    F = matrix(:,:,1); X = matrix(:,:,2); Y = matrix(:,:,3);   % [m x n] frame, x, y
-
-    % single-step (lag-1) quantities for rawSteps / steps / CSD (keep MAGNITUDE)
-    dT1 = F(2:m,:) - F(1:m-1,:);
-    dS1 = sqrt((X(2:m,:)-X(1:m-1,:)).^2 + (Y(2:m,:)-Y(1:m-1,:)).^2);
-    rawSteps = NaN(m-1, n, 2);
-    rawSteps(:,:,1) = dT1;
-    rawSteps(:,:,2) = dS1;
-    steps = dS1 ./ dT1;                % per-FRAME speed (µm/frame) — a rate, not a distance
-    % CSD = cumulative path length in µm: sum the ACTUAL step distances, not the frame-normalized
-    % speeds. Summing dS1./dT1 charges a gap-closed step only its per-frame average, so a 2-frame
-    % gap contributes half the distance the molecule actually covered — and the result is not even
-    % in µm unless every dT is 1. Measured on the WithER cell (86.6% of tracks contain a 2-frame
-    % gap): total path length was understated by a median of 2.0% and up to 11.5% per track.
-    % Consumers read this as µm (spt_pipeline_app: "cumulative displacement (\mum)").
-    CSD   = cumsum(dS1, 1);            % CSD(j,:) = path length through step j (NaN past track end)
-
-    % data-integrity guard (the legacy "doubleLag" check): sorted frames must be
-    % strictly increasing within a track, else a (start,lag) pair is ambiguous.
-    if any(dT1(isfinite(dT1)) == 0)
-        error('TrackImporter_direct:doubleLag', ...
-            'A frame registered twice within a track in %s.', base);
-    end
-
-    % MSD = mean SQUARED displacement <r^2> (um^2). For each position offset o,
-    % add every real pair's squared displacement to bin (frameGap, track).
-    sumSD = zeros(m-1, n); sumSD2 = zeros(m-1, n); cntSD = zeros(m-1, n);
-    for o = 1:m-1
-        df  = F(1+o:m,:) - F(1:m-o,:);                              % [(m-o) x n] frame gap
-        dsq = (X(1+o:m,:)-X(1:m-o,:)).^2 + (Y(1+o:m,:)-Y(1:m-o,:)).^2;
-        % dsq>0 reproduces the legacy MSD exactly: the old code used
-        % MSDcomplete==0 as its "no pair" sentinel, which also dropped the rare
-        % EXACT-zero-displacement pair (e.g. a TrackMate gap-filled duplicate
-        % position). Drop the same pairs so this stays a pure speed-up.
-        % Bin by INTEGER FRAME lag regardless of TimeUnit: in 'seconds' mode the time gap is
-        % frameGap*frameInt, so recover the integer frame gap — else df is non-integer and every
-        % pair is dropped, silently producing an all-NaN MSD.
-        lagF = df; if ~useFrame && frameInt>0, lagF = df./frameInt; end
-        valid = isfinite(lagF) & isfinite(dsq) & lagF>=1 & lagF<=(m-1) & abs(lagF-round(lagF))<1e-6 & dsq>0;
-        if ~any(valid(:)), continue; end
-        lagF = round(lagF);
-        [rr, cc] = find(valid);
-        rr = rr(:); cc = cc(:);
-        lin  = sub2ind(size(df), rr, cc);
-        % df(lin)/dsq(lin) follow df's ROW orientation when df is a single row (offset o=m-1
-        % with >=2 tracks at the max length), so force COLUMNS — else [lagv,cc] is 1xK vs Kx1
-        % and accumarray errors. (rr/cc already columns above.)
-        lagv = lagF(lin);  lagv = lagv(:);                        % integer FRAME lag per pair
-        dv   = dsq(lin); dv   = dv(:);
-        sumSD  = sumSD  + accumarray([lagv, cc], dv,    [m-1, n], @sum, 0);
-        sumSD2 = sumSD2 + accumarray([lagv, cc], dv.^2, [m-1, n], @sum, 0);
-        cntSD  = cntSD  + accumarray([lagv, cc], 1,     [m-1, n], @sum, 0);
-    end
-
-    MSD      = sumSD ./ cntSD;                     % [lag x track]; 0/0 -> NaN
-    MSDvar   = sumSD2 ./ cntSD - MSD.^2;           % population variance (= std(...,1)^2)
-    MSDvar(MSDvar < 0) = 0;                        % clamp tiny round-off negatives
-    MSDstdev = sqrt(MSDvar);
-    noPair   = (cntSD == 0);
-    MSD(noPair) = NaN; MSDstdev(noPair) = NaN;
-    % Standard error of THIS track's MSD at THIS lag = its own spread over its own pair count.
-    % It was previously divided by sum(isfinite(MSD),2) — the number of TRACKS that happen to have
-    % a finite MSD at that lag (2..838 here) — so a track with 374 pairs and a track with 1 pair
-    % got the same divisor, and the error bars came out a median 4x too small (range 10x too small
-    % to 3.7x too large). cntSD is the pair count that actually went into MSD(lag,track).
-    MSDerror = MSDstdev ./ sqrt(cntSD);
-    MSDerror(noPair) = NaN;
-    MSDdata  = [];                                 % legacy 3-D array — unused (Part1 nulls it)
-
-    % CSDnorm — normalize each track to its total cumulative step
-    Totals = zeros(1,n);
-    for j = 1:n
-        L = RealLengths(j);
-        if L >= 2
-            Totals(j) = CSD(L-1, j);
-        else
-            Totals(j) = NaN;                     % length-1 track (shouldn't occur)
-        end
-    end
-    CSDnorm = bsxfun(@rdivide, CSD, Totals);
-
-    rawVector = NaN(m-1, n, 2);
-    rawVector(:,:,1) = diff(matrix(:,:,2), 1, 1);
-    rawVector(:,:,2) = diff(matrix(:,:,3), 1, 1);
-    vector = bsxfun(@rdivide, rawVector, rawSteps(:,:,1));
-
-    % ---- optional intensities + mito/ER distance + ALL detections from the spots CSV ----
-    intens = []; allSpots = []; mitoDist = []; erDist = [];
-    if opt.AttachCSV
-        [intens, allSpots, mitoDist, erDist] = attach_intensities(inputDir, base, variant, trkCols, spotIDs, m, n, useFrame, frameInt);
-        [geoStep, geoDim, tSec] = attach_geo_(inputDir, base, trkCols, spotIDs, m, n);
-    end
-
-    % ---- padded-layout size guard ----
-    % Every per-localization field is [nF x nT] with nF set by the SINGLE longest track, so one
-    % outlier track inflates every column of this cell. Size is ~200*nF*nT bytes; at 23% occupancy
-    % that is already 70 MB for 838 tracks, and a 5981-frame track would make one cell ~1 GB at 1.5%
-    % occupancy. Warn before that lands silently in a hundreds-of-cells run. See docs/DATA_STRUCTURE.md.
-    occ = sum(RealLengths) / max(m*n, 1);
-    estMB = 200 * m * n / 1048576;
-    if estMB > 250 || (occ < 0.10 && estMB > 60)
-        warning('TrackImporter_direct:paddedSize', ...
-            ['%s: padded layout is ~%.0f MB in memory at %.1f%% occupancy (nF=%d set by the longest ' ...
-             'track, nT=%d). Hundreds of cells at this size will not fit in RAM — see ' ...
-             'docs/DATA_STRUCTURE.md (per-cell files / CSR).'], base, estMB, 100*occ, m, n);
-    end
-
-    % ---- store ----
-    k = numel(Tracks) + 1;
-    Tracks(k).file     = [base opt.FileSuffix];
-    Tracks(k).lengths  = RealLengths(:);
-    Tracks(k).matrix   = matrix;
-    Tracks(k).center   = center;
-    Tracks(k).rawSteps = rawSteps;
-    Tracks(k).steps    = steps;
-    Tracks(k).MSDdata  = MSDdata;
-    Tracks(k).MSD      = MSD;
-    Tracks(k).MSDstdev = MSDstdev;
-    Tracks(k).MSDerror = MSDerror;
-    Tracks(k).CSD      = CSD;
-    Tracks(k).CSDnorm  = CSDnorm;
-    Tracks(k).rawVector= rawVector;
-    Tracks(k).vector   = vector;
-    Tracks(k).intens   = intens;
-    Tracks(k).allSpots = allSpots;   % struct(FRAME,X,Y[,DIST.<key>]) of EVERY detection (tracked + untracked)
-    % Per-spot distances, KEYED ONLY (step 4 of the reference-channel migration — see
-    % cs_channel_fields). The flat mitoDist/erDist pair this used to write alongside is gone: no
-    % file in the repo reads it any more, so it was pure duplication of the largest arrays in
-    % the struct.
-    %
-    % Only a channel this cell actually HAS gets a key — an absent key is how a project carries
-    % cells with different channel sets, which is the whole point of the move. The field itself is
-    % set on every element (possibly to an empty struct) so the Tracks array stays concatenable
-    % across cells.
-    %
-    % Builds made before this still LOAD: cs_channel_dist and cs_channel_has keep their fallback to
-    % the flat names. Only writing stopped.
-    Tracks(k).dist = struct();
-    if ~isempty(mitoDist), Tracks(k).dist.mito = mitoDist; end
-    if ~isempty(erDist),   Tracks(k).dist.er   = erDist;   end
-    Tracks(k).trackIDs = trackIDs(:);   % TrackMate TRACK_ID per matrix column (NaN if the XML omits it)
-    % From Tool 1's spots CSV, when it has them (set on every element, [] otherwise, so the array
-    % stays concatenable):
-    %   geoStep [m x n]  length ALONG THE ER of the link INTO each localization, um (ER-geodesic runs;
-    %                    NaN for a track's first localization, where no ER path was found, and for a
-    %                    link that curation made between spots Tool 1 had not linked)
-    %   geoDim  [m x n]  1 = that step ran along a tubule (<step^2> = 2*D*dt + 2*sigma^2), 2 = not
-    %   tSec    [m x n]  the real time of each localization, s (T_s: a frame-times file, or FRAME x dt)
-    if ~exist('geoStep', 'var'), geoStep = []; geoDim = []; tSec = []; end
-    Tracks(k).geoStep = geoStep; Tracks(k).geoDim = geoDim; Tracks(k).tSec = tSec;
-    Tracks(k).frameInterval = frameInt; % seconds per frame from the XML root (1 if absent) — real-time clock
-    % Per-CELL calibration. dt already came from this cell's own XML; pixel size and field of view
-    % come from this cell's own image where the acquisition chain kept the TIFF resolution tags, and
-    % otherwise from the project-level Calibration panel. Storing all four per cell is what lets one
-    % project (or one comparison) hold acquisitions from DIFFERENT cameras and frame rates — the
-    % downstream code reads Tracks(k).*, never a single global.
-    Tracks(k).calib = cell_calib(xmlPath, opt.Calib, frameInt);
-
+    if isempty(Tracks), Tracks = T; else, Tracks(end+1) = T; end %#ok<AGROW>
     if opt.Verbose
-        fprintf('   %d tracks, max length %d, frameInterval=%g\n', n, m, frameInt);
+        fprintf('   %s: %d tracks, max length %d, frameInterval=%g\n', names{i}, numel(T.lengths), ...
+            size(T.matrix, 1), T.frameInterval);
     end
 end
 
@@ -314,6 +156,204 @@ end % TrackImporter_direct
 
 
 % =====================================================================
+function [T, note] = import_cell(xmlPath, inputDir, attachCSV, useFrame, fileSuffix, calib)
+% One cell: its tracks XML (and spots CSV) -> one element of the TrackStruct, [] if it has no tracks.
+% note is the padded-size warning text ('' if none): the caller issues it, since a warning raised on a
+% parallel worker would not reach the Command Window.
+T = []; note = '';
+[~, xmlBase] = fileparts(xmlPath);
+% base name = strip the trailing '_tracks' / '_tracks_filtered' / '_tracks_curated', keeping the
+% variant so the spots CSV can be paired with the SAME stage of the pipeline (see below).
+base = regexprep(xmlBase, '_tracks(_filtered|_curated)?$', '');
+vtok = regexp(xmlBase, '_tracks(_filtered|_curated)?$', 'tokens', 'once');
+variant = ''; if ~isempty(vtok), variant = vtok{1}; end   % '' | '_filtered' | '_curated'
+
+% ---- parse the custom Tracks XML ----
+[trkCols, frameInt, spotIDs, trackIDs] = parse_tracks_xml(xmlPath, useFrame);
+% trkCols is a cell array {1 x nTracks}, each an [k x 3] matrix of
+% [time, x, y] rows already sorted by frame.
+n = numel(trkCols);
+if n == 0, return; end
+RealLengths = cellfun(@(c) size(c,1), trkCols);
+m = max(RealLengths);
+
+% ---- assemble matrix (m x n x 3), dim3 = (t,x,y); pad with NaN ----
+matrix = NaN(m, n, 3);
+for j = 1:n
+    c = trkCols{j};
+    matrix(1:size(c,1), j, :) = reshape(c, size(c,1), 1, 3);
+end
+
+% ==== kinematics — offset-loop MSD, O(m^2) time / O(m*n) memory ====
+% (The legacy version built three [m x n x m] scratch arrays and masked them
+%  per lag -> O(m^3) time and gigabytes for long tracks. This gives the SAME
+%  numbers by accumulating each pair's squared displacement into (lag,track)
+%  bins keyed by integer frame gap.)
+center = bsxfun(@minus, matrix, matrix(1,:,:));
+
+F = matrix(:,:,1); X = matrix(:,:,2); Y = matrix(:,:,3);   % [m x n] frame, x, y
+
+% single-step (lag-1) quantities for rawSteps / steps / CSD (keep MAGNITUDE)
+dT1 = F(2:m,:) - F(1:m-1,:);
+dS1 = sqrt((X(2:m,:)-X(1:m-1,:)).^2 + (Y(2:m,:)-Y(1:m-1,:)).^2);
+rawSteps = NaN(m-1, n, 2);
+rawSteps(:,:,1) = dT1;
+rawSteps(:,:,2) = dS1;
+steps = dS1 ./ dT1;                % per-FRAME speed (µm/frame) — a rate, not a distance
+% CSD = cumulative path length in µm: sum the ACTUAL step distances, not the frame-normalized
+% speeds. Summing dS1./dT1 charges a gap-closed step only its per-frame average, so a 2-frame
+% gap contributes half the distance the molecule actually covered — and the result is not even
+% in µm unless every dT is 1. Measured on the WithER cell (86.6% of tracks contain a 2-frame
+% gap): total path length was understated by a median of 2.0% and up to 11.5% per track.
+% Consumers read this as µm (spt_pipeline_app: "cumulative displacement (\mum)").
+CSD   = cumsum(dS1, 1);            % CSD(j,:) = path length through step j (NaN past track end)
+
+% data-integrity guard (the legacy "doubleLag" check): sorted frames must be
+% strictly increasing within a track, else a (start,lag) pair is ambiguous.
+if any(dT1(isfinite(dT1)) == 0)
+    error('TrackImporter_direct:doubleLag', ...
+        'A frame registered twice within a track in %s.', base);
+end
+
+% MSD = mean SQUARED displacement <r^2> (um^2). For each position offset o,
+% add every real pair's squared displacement to bin (frameGap, track).
+sumSD = zeros(m-1, n); sumSD2 = zeros(m-1, n); cntSD = zeros(m-1, n);
+for o = 1:m-1
+    df  = F(1+o:m,:) - F(1:m-o,:);                              % [(m-o) x n] frame gap
+    dsq = (X(1+o:m,:)-X(1:m-o,:)).^2 + (Y(1+o:m,:)-Y(1:m-o,:)).^2;
+    % dsq>0 reproduces the legacy MSD exactly: the old code used
+    % MSDcomplete==0 as its "no pair" sentinel, which also dropped the rare
+    % EXACT-zero-displacement pair (e.g. a TrackMate gap-filled duplicate
+    % position). Drop the same pairs so this stays a pure speed-up.
+    % Bin by INTEGER FRAME lag regardless of TimeUnit: in 'seconds' mode the time gap is
+    % frameGap*frameInt, so recover the integer frame gap — else df is non-integer and every
+    % pair is dropped, silently producing an all-NaN MSD.
+    lagF = df; if ~useFrame && frameInt>0, lagF = df./frameInt; end
+    valid = isfinite(lagF) & isfinite(dsq) & lagF>=1 & lagF<=(m-1) & abs(lagF-round(lagF))<1e-6 & dsq>0;
+    if ~any(valid(:)), continue; end
+    lagF = round(lagF);
+    [rr, cc] = find(valid);
+    rr = rr(:); cc = cc(:);
+    lin  = sub2ind(size(df), rr, cc);
+    % df(lin)/dsq(lin) follow df's ROW orientation when df is a single row (offset o=m-1
+    % with >=2 tracks at the max length), so force COLUMNS — else [lagv,cc] is 1xK vs Kx1
+    % and accumarray errors. (rr/cc already columns above.)
+    lagv = lagF(lin);  lagv = lagv(:);                        % integer FRAME lag per pair
+    dv   = dsq(lin); dv   = dv(:);
+    sumSD  = sumSD  + accumarray([lagv, cc], dv,    [m-1, n], @sum, 0);
+    sumSD2 = sumSD2 + accumarray([lagv, cc], dv.^2, [m-1, n], @sum, 0);
+    cntSD  = cntSD  + accumarray([lagv, cc], 1,     [m-1, n], @sum, 0);
+end
+
+MSD      = sumSD ./ cntSD;                     % [lag x track]; 0/0 -> NaN
+MSDvar   = sumSD2 ./ cntSD - MSD.^2;           % population variance (= std(...,1)^2)
+MSDvar(MSDvar < 0) = 0;                        % clamp tiny round-off negatives
+MSDstdev = sqrt(MSDvar);
+noPair   = (cntSD == 0);
+MSD(noPair) = NaN; MSDstdev(noPair) = NaN;
+% Standard error of THIS track's MSD at THIS lag = its own spread over its own pair count.
+% It was previously divided by sum(isfinite(MSD),2) — the number of TRACKS that happen to have
+% a finite MSD at that lag (2..838 here) — so a track with 374 pairs and a track with 1 pair
+% got the same divisor, and the error bars came out a median 4x too small (range 10x too small
+% to 3.7x too large). cntSD is the pair count that actually went into MSD(lag,track).
+MSDerror = MSDstdev ./ sqrt(cntSD);
+MSDerror(noPair) = NaN;
+MSDdata  = [];                                 % legacy 3-D array — unused (Part1 nulls it)
+
+% CSDnorm — normalize each track to its total cumulative step
+Totals = zeros(1,n);
+for j = 1:n
+    L = RealLengths(j);
+    if L >= 2
+        Totals(j) = CSD(L-1, j);
+    else
+        Totals(j) = NaN;                     % length-1 track (shouldn't occur)
+    end
+end
+CSDnorm = bsxfun(@rdivide, CSD, Totals);
+
+rawVector = NaN(m-1, n, 2);
+rawVector(:,:,1) = diff(matrix(:,:,2), 1, 1);
+rawVector(:,:,2) = diff(matrix(:,:,3), 1, 1);
+vector = bsxfun(@rdivide, rawVector, rawSteps(:,:,1));
+
+% ---- optional intensities + mito/ER distance + ALL detections from the spots CSV ----
+intens = []; allSpots = []; mitoDist = []; erDist = [];
+if attachCSV
+    [intens, allSpots, mitoDist, erDist] = attach_intensities(inputDir, base, variant, trkCols, spotIDs, m, n, useFrame, frameInt);
+    [geoStep, geoDim, tSec] = attach_geo_(inputDir, base, trkCols, spotIDs, m, n);
+end
+
+% ---- padded-layout size guard ----
+% Every per-localization field is [nF x nT] with nF set by the SINGLE longest track, so one
+% outlier track inflates every column of this cell. Size is ~200*nF*nT bytes; at 23% occupancy
+% that is already 70 MB for 838 tracks, and a 5981-frame track would make one cell ~1 GB at 1.5%
+% occupancy. Warn before that lands silently in a hundreds-of-cells run. See docs/DATA_STRUCTURE.md.
+occ = sum(RealLengths) / max(m*n, 1);
+estMB = 200 * m * n / 1048576;
+if estMB > 250 || (occ < 0.10 && estMB > 60)
+    note = sprintf( ...
+        ['%s: padded layout is ~%.0f MB in memory at %.1f%% occupancy (nF=%d set by the longest ' ...
+         'track, nT=%d). Hundreds of cells at this size will not fit in RAM — see ' ...
+         'docs/DATA_STRUCTURE.md (per-cell files / CSR).'], base, estMB, 100*occ, m, n);
+end
+
+% ---- store ----
+% The fields in the order the TrackStruct has always had them (the template the caller starts from).
+T = cell2struct(cell(17, 1), {'file','lengths','matrix','center','rawSteps','steps','MSDdata','MSD', ...
+    'MSDerror','MSDstdev','CSD','CSDnorm','rawVector','vector','intens','allSpots','dist'}, 1);
+T.file     = [base fileSuffix];
+T.lengths  = RealLengths(:);
+T.matrix   = matrix;
+T.center   = center;
+T.rawSteps = rawSteps;
+T.steps    = steps;
+T.MSDdata  = MSDdata;
+T.MSD      = MSD;
+T.MSDstdev = MSDstdev;
+T.MSDerror = MSDerror;
+T.CSD      = CSD;
+T.CSDnorm  = CSDnorm;
+T.rawVector= rawVector;
+T.vector   = vector;
+T.intens   = intens;
+T.allSpots = allSpots;   % struct(FRAME,X,Y[,DIST.<key>]) of EVERY detection (tracked + untracked)
+% Per-spot distances, KEYED ONLY (step 4 of the reference-channel migration — see
+% cs_channel_fields). The flat mitoDist/erDist pair this used to write alongside is gone: no
+% file in the repo reads it any more, so it was pure duplication of the largest arrays in
+% the struct.
+%
+% Only a channel this cell actually HAS gets a key — an absent key is how a project carries
+% cells with different channel sets, which is the whole point of the move. The field itself is
+% set on every element (possibly to an empty struct) so the Tracks array stays concatenable
+% across cells.
+%
+% Builds made before this still LOAD: cs_channel_dist and cs_channel_has keep their fallback to
+% the flat names. Only writing stopped.
+T.dist = struct();
+if ~isempty(mitoDist), T.dist.mito = mitoDist; end
+if ~isempty(erDist),   T.dist.er   = erDist;   end
+T.trackIDs = trackIDs(:);   % TrackMate TRACK_ID per matrix column (NaN if the XML omits it)
+% From Tool 1's spots CSV, when it has them (set on every element, [] otherwise, so the array
+% stays concatenable):
+%   geoStep [m x n]  length ALONG THE ER of the link INTO each localization, um (ER-geodesic runs;
+%                    NaN for a track's first localization, where no ER path was found, and for a
+%                    link that curation made between spots Tool 1 had not linked)
+%   geoDim  [m x n]  1 = that step ran along a tubule (<step^2> = 2*D*dt + 2*sigma^2), 2 = not
+%   tSec    [m x n]  the real time of each localization, s (T_s: a frame-times file, or FRAME x dt)
+if ~exist('geoStep', 'var'), geoStep = []; geoDim = []; tSec = []; end
+T.geoStep = geoStep; T.geoDim = geoDim; T.tSec = tSec;
+T.frameInterval = frameInt; % seconds per frame from the XML root (1 if absent) — real-time clock
+% Per-CELL calibration. dt already came from this cell's own XML; pixel size and field of view
+% come from this cell's own image where the acquisition chain kept the TIFF resolution tags, and
+% otherwise from the project-level Calibration panel. Storing all four per cell is what lets one
+% project (or one comparison) hold acquisitions from DIFFERENT cameras and frame rates — the
+% downstream code reads T.*, never a single global.
+T.calib = cell_calib(xmlPath, calib, frameInt);
+end
+
+
+% =====================================================================
 function [trkCols, frameInt, spotIDs, trackIDs] = parse_tracks_xml(xmlPath, useFrame)
 % Parse the custom <Tracks><Track><Spot .../> XML into per-track [k x 3]
 % matrices of [time, x, y], sorted by FRAME. time = FRAME (integer) if
@@ -321,6 +361,13 @@ function [trkCols, frameInt, spotIDs, trackIDs] = parse_tracks_xml(xmlPath, useF
 % column (NaN where a Spot has no SPOT_ID attribute), for the exact CSV join.
 % trackIDs(t) is the TrackMate TRACK_ID of track t (NaN if absent), so the
 % matrix columns can be traced back to the original TrackMate ids.
+% Read as text first (spt_read_tracks_xml): the same answer ~30x faster. The DOM walk below stays as
+% the fallback for a file that does not look like this toolkit's format.
+try
+    [trkCols, frameInt, spotIDs, trackIDs] = spt_read_tracks_xml(xmlPath, useFrame);
+    return
+catch
+end
 xdoc = xmlread(xmlPath);
 root = xdoc.getDocumentElement();
 frameInt = str2double(char(root.getAttribute('frameInterval')));

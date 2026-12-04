@@ -159,6 +159,15 @@ This is for one protein labelled with two dyes, each colour tracked on its own o
 
 ## New in Tools 2 and 3 (analysis)
 
+- **Parallel workers** (`spt_par_map`), with the Parallel Computing Toolbox. The answers are the
+  same as one cell at a time. `setpref('SPTinMatlab','parallel',false)` turns them off.
+  - Tool 3's build runs one cell per worker and reads the tracks XML as text
+    (`spt_read_tracks_xml`). 16 cells: 555 s before, 68 s now (103 s when the workers start).
+  - Tool 2's batch filter runs one cell per worker (`spt_curate_batch_cell`). The open cell and the
+    batch share `spt_curate_ops`, so they keep the same tracks.
+  - Tool 4 reads the mask stacks on the workers when the picker first opens. The diffusion map
+    (`cs_tessellate`) stays one cell at a time by default: its k-means already uses every core, and
+    12 workers took 133 s against 111 s.
 - **Diffusive states:**
   - `spt_track_states` adds a state and a confinement ratio to every localization.
   - `spt_step_states` gives D at every step and where it changes.

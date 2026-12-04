@@ -55,10 +55,13 @@ function varargout = cs_tessellate(varargin)
 %       .minSteps (20) steps a tessel needs before D is reported
 %       .estimator ('lag1'|'cve')  .sigmaUm (project precNm, else 0.03)  .maskImage ([])
 %       .cells (cellstr) .save (true) .verbose (true) .seed (0, for reproducible k-means)
-%       .progress  f(frac, msg) called before each cell - a few seconds per cell is long enough
+%       .progress  f(frac, msg) called as each cell finishes - a few seconds per cell is long enough
 %                  that a window with no progress looks hung
 %       .cancelled f() -> true to stop early. Nothing is saved when it does: half a diffusion map
 %                  saved under the same name as a whole one is worse than no map.
+%   opts.parallel = true runs the cells on parallel workers (spt_par_map). Off by default: measured
+%   on 16 cells, one at a time took 111 s and 12 workers 133 s, because k-means already uses every
+%   core of this MATLAB and a worker has one. The map is the same either way.
 %
 % OUTPUT TS(k): file, nLoc, nTessels, centres [t x 2 um], D [t x 1 um^2/s], nLocs, nSteps,
 %   areaUm2, density (locs/um^2), poly {t x 1} clipped polygons [p x 2 um] (NaN rows separate the
@@ -102,82 +105,44 @@ todo = 1:numel(Tracks);
 if ~isempty(wantCells)
     todo = todo(arrayfun(@(i) ismember(cellBase(Tracks(i).file), wantCells), todo));
 end
+% One item per cell, through spt_par_map: one after another by default (k-means already uses every
+% core here), on parallel workers with opts.parallel = true. Each cell seeds its own random stream
+% (opts.seed), so the map is the same either way.
+args = {}; names = {};
 for q = 1:numel(todo)
     i = todo(q);
     [~, base] = fileparts(char(Tracks(i).file));
-    if ~isempty(isCancel) && isCancel()
-        if verb, fprintf('cs_tessellate: cancelled after %d of %d cells - nothing saved\n', q-1, numel(todo)); end
-        varargout{1} = TS; return;
-    end
-    if ~isempty(onProg), onProg((q-1)/numel(todo), sprintf('%s (%d of %d)', base, q, numel(todo))); end
     M = Tracks(i).matrix;
     if isempty(M), continue; end
-    X = M(:,:,2); Y = M(:,:,3); F = M(:,:,1);
-    ok = isfinite(X) & isfinite(Y);
-    if nnz(ok) < 2*minLocs, continue; end
+    if nnz(isfinite(M(:,:,2)) & isfinite(M(:,:,3))) < 2*minLocs, continue; end
     dt = getf2(Tracks(i), 'frameInterval', getf2(Tracks(i), 'dt', 0.02));
     sig = getf(opts, 'sigmaUm', calibSigma(Tracks(i)));
     [~, SF, grid] = cs_load_windows(anaDir, base, 1, gridDef, SFdef);
-
-    % ---- the region the tessels must stay inside -------------------------------------------------
-    [mask, mInfo] = regionMask(X(ok), Y(ok), SF, grid, maskImg);
-    P = maskPoly(mask, SF);
-
-    % ---- seeds on the localizations --------------------------------------------------------------
-    xy = [X(ok) Y(ok)]; nLoc = size(xy, 1);
-    k = max(1, round(nLoc / minLocs));
-    rng(seed);
-    if k == 1, lab = ones(nLoc,1); C = mean(xy,1);
-    else
-        ws = warning('off', 'stats:kmeans:FailedToConverge');   % tessel edges, not cluster identity
-        [lab, C] = kmeans(xy, k, 'Start','plus', 'MaxIter',150, 'Replicates',1, 'EmptyAction','singleton');
-        warning(ws);
-    end
-
-    % ---- steps: single-frame, assigned by the tessel of their FIRST localization -----------------
-    labFull = nan(size(X)); labFull(ok) = lab;
-    dx = diff(X,1,1); dy = diff(Y,1,1); df = diff(F,1,1);
-    good = isfinite(dx) & isfinite(dy) & df == 1;
-    sLab = labFull(1:end-1, :);
-    g = good & isfinite(sLab);
-    stepTess = sLab(g); dxs = dx(g); dys = dy(g);
-    % second step of each consecutive pair (for 'cve'), NaN where the pair is broken
-    dx2 = [dx(2:end,:); nan(1,size(dx,2))]; dy2 = [dy(2:end,:); nan(1,size(dy,2))];
-    ok2 = [good(2:end,:); false(1,size(good,2))];
-    dxs2 = dx2(g); dys2 = dy2(g); pairOK = ok2(g);
-
-    nT = size(C,1);
-    D = nan(nT,1); nStep = zeros(nT,1); nLocs = zeros(nT,1); areaUm2 = nan(nT,1); poly = cell(nT,1);
-    for t = 1:nT
-        m = stepTess == t; nStep(t) = nnz(m); nLocs(t) = nnz(lab == t);
-        if nStep(t) >= minSteps
-            if strcmp(estimator, 'cve')
-                D(t) = cveD(dxs(m), dys(m), dxs2(m), dys2(m), pairOK(m), dt);
-            else
-                dr2 = dxs(m).^2 + dys(m).^2;
-                D(t) = max(0, (mean(dr2) - 4*sig^2) / (4*dt));
-            end
-        end
-    end
-
-    % ---- polygons, clipped to the region ---------------------------------------------------------
-    [poly, areaUm2] = clipCells(C, P, SF*grid);
-
-    keep = nLocs > 0;
-    e = struct('file', base, 'cellIndex', i, 'nLoc', nLoc, 'nTessels', nnz(keep), ...
-        'centres', C(keep,:), 'D', D(keep), 'nLocs', nLocs(keep), 'nSteps', nStep(keep), ...
-        'areaUm2', areaUm2(keep), 'density', nLocs(keep) ./ max(areaUm2(keep), eps), ...
-        'poly', {poly(keep)}, 'matrixSize', size(X), ...
-        'locIdx', uint32(find(ok)), 'locTess', uint16(relabel(lab, keep)), ...
-        'minLocs', minLocs, 'minSteps', minSteps, 'estimator', estimator, 'sigmaUm', sig, 'dt', dt, ...
-        'mask', mInfo.src, 'supportFrac', mInfo.frac, 'SF', SF, 'grid', grid);
+    args{end+1} = {M, base, i, dt, sig, SF, grid, maskImg, minLocs, minSteps, estimator, seed}; %#ok<AGROW>
+    names{end+1} = base; %#ok<AGROW>
+end
+nC = numel(args);
+if ~isempty(onProg) && nC > 0, onProg(0, sprintf('%s (%d cells)', names{1}, nC)); end
+po = struct('gbPerWorker', 3, 'cancel', isCancel, 'parallel', getf(opts, 'parallel', false), ...
+    'status', @(m) progMsg(onProg, 0, m), ...
+    'progress', @(d, n, k) progMsg(onProg, d/n, sprintf('%s (%d of %d done)', names{k}, d, n)));
+[res, pinfo] = spt_par_map(@tessCell, args, po);
+for q = 1:nC
+    e = res{q};
+    if isempty(e), continue; end
     if isempty(TS), TS = e; else, TS(end+1) = e; end %#ok<AGROW>
     if verb
         fprintf('  %-46s %6d locs -> %4d tessels, median %d locs, D %.3f um^2/s (%d without enough steps)\n', ...
-            base, nLoc, e.nTessels, median(e.nLocs), median(e.D, 'omitnan'), nnz(isnan(e.D)));
+            names{q}, e.nLoc, e.nTessels, median(e.nLocs), median(e.D, 'omitnan'), nnz(isnan(e.D)));
     end
     nanFrac(end+1) = mean(isnan(e.D)); %#ok<AGROW>
 end
+if pinfo.cancelled
+    if verb, fprintf('cs_tessellate: cancelled after %d of %d cells - nothing saved\n', sum(pinfo.done), nC); end
+    varargout{1} = TS; return;
+end
+bad = find(~cellfun(@isempty, pinfo.errors), 1);
+if ~isempty(bad), error('cs_tessellate:cell', '%s: %s', names{bad}, pinfo.errors{bad}); end
 
 % Short tracks are the limit here, not the seeding: a tessel needs minSteps single-frame steps
 % before it gets a D, and with a median track of a few dozen localizations most of a cell's steps
@@ -193,6 +158,69 @@ if doSave && ~isempty(TS)
     if verb, fprintf('cs_tessellate: %d cell(s) -> %s\n', numel(TS), fullfile(anaDir, 'CS_tessellation.mat')); end
 end
 varargout{1} = TS;
+end
+
+% =================================================================================================
+function e = tessCell(M, base, i, dt, sig, SF, grid, maskImg, minLocs, minSteps, estimator, seed)
+% One cell's tessels and their D (the per-cell work of cs_tessellate, so cells can run on workers).
+X = M(:,:,2); Y = M(:,:,3); F = M(:,:,1);
+ok = isfinite(X) & isfinite(Y);
+% ---- the region the tessels must stay inside -------------------------------------------------
+[mask, mInfo] = regionMask(X(ok), Y(ok), SF, grid, maskImg);
+P = maskPoly(mask, SF);
+
+% ---- seeds on the localizations --------------------------------------------------------------
+xy = [X(ok) Y(ok)]; nLoc = size(xy, 1);
+k = max(1, round(nLoc / minLocs));
+rng(seed, 'twister');   % the client's default generator, named: a worker's default is another
+if k == 1, lab = ones(nLoc,1); C = mean(xy,1);
+else
+    ws = warning('off', 'stats:kmeans:FailedToConverge');   % tessel edges, not cluster identity
+    [lab, C] = kmeans(xy, k, 'Start','plus', 'MaxIter',150, 'Replicates',1, 'EmptyAction','singleton');
+    warning(ws);
+end
+
+% ---- steps: single-frame, assigned by the tessel of their FIRST localization -----------------
+labFull = nan(size(X)); labFull(ok) = lab;
+dx = diff(X,1,1); dy = diff(Y,1,1); df = diff(F,1,1);
+good = isfinite(dx) & isfinite(dy) & df == 1;
+sLab = labFull(1:end-1, :);
+g = good & isfinite(sLab);
+stepTess = sLab(g); dxs = dx(g); dys = dy(g);
+% second step of each consecutive pair (for 'cve'), NaN where the pair is broken
+dx2 = [dx(2:end,:); nan(1,size(dx,2))]; dy2 = [dy(2:end,:); nan(1,size(dy,2))];
+ok2 = [good(2:end,:); false(1,size(good,2))];
+dxs2 = dx2(g); dys2 = dy2(g); pairOK = ok2(g);
+
+nT = size(C,1);
+D = nan(nT,1); nStep = zeros(nT,1); nLocs = zeros(nT,1); areaUm2 = nan(nT,1); poly = cell(nT,1);
+for t = 1:nT
+    m = stepTess == t; nStep(t) = nnz(m); nLocs(t) = nnz(lab == t);
+    if nStep(t) >= minSteps
+        if strcmp(estimator, 'cve')
+            D(t) = cveD(dxs(m), dys(m), dxs2(m), dys2(m), pairOK(m), dt);
+        else
+            dr2 = dxs(m).^2 + dys(m).^2;
+            D(t) = max(0, (mean(dr2) - 4*sig^2) / (4*dt));
+        end
+    end
+end
+
+% ---- polygons, clipped to the region ---------------------------------------------------------
+[poly, areaUm2] = clipCells(C, P, SF*grid);
+
+keep = nLocs > 0;
+e = struct('file', base, 'cellIndex', i, 'nLoc', nLoc, 'nTessels', nnz(keep), ...
+    'centres', C(keep,:), 'D', D(keep), 'nLocs', nLocs(keep), 'nSteps', nStep(keep), ...
+    'areaUm2', areaUm2(keep), 'density', nLocs(keep) ./ max(areaUm2(keep), eps), ...
+    'poly', {poly(keep)}, 'matrixSize', size(X), ...
+    'locIdx', uint32(find(ok)), 'locTess', uint16(relabel(lab, keep)), ...
+    'minLocs', minLocs, 'minSteps', minSteps, 'estimator', estimator, 'sigmaUm', sig, 'dt', dt, ...
+    'mask', mInfo.src, 'supportFrac', mInfo.frac, 'SF', SF, 'grid', grid);
+end
+
+function progMsg(onProg, frac, msg)
+if ~isempty(onProg), try, onProg(frac, msg); catch, end, end
 end
 
 % =================================================================================================

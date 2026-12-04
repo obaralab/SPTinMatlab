@@ -34,6 +34,7 @@ S.spots_t        = table();
 S.track_metrics  = table();
 S.xml_doc        = [];
 S.builtin_xml_doc = [];   % TrackMate session XML for builtin export
+S.batchDlg = [];         % the batch filter's progress bar while it runs
 S.file_list      = {};   % {xml_path, csv_path, base_name, builtin_xml_path}
 S.current_file   = 0;
 S.frame_interval = 1;
@@ -890,32 +891,10 @@ end
     end
 
     function T = apply_cuts_to(T, cuts)
-        % Rebuild TRACK_ID from the ORIGINAL ids plus a cut list. Walk each original chain in frame
-        % order and switch to the minted id every time we leave a cut spot; a fragment that is itself
-        % cut again simply switches twice, so nested cuts need no special case. An uncut track keeps
-        % its original id exactly, which is what lets a manual override on it survive a cut made
-        % elsewhere in the cell.
-        % Shared by the interactive path and the batch so the two cannot drift apart — the batch
-        % re-derives its table from the XML on disk and would otherwise re-introduce the mislinkage.
-        if ~ismember('ORIG_TRACK_ID', T.Properties.VariableNames)
-            T.ORIG_TRACK_ID = T.TRACK_ID;         % batch tables arrive with only the tracker's ids
-        end
-        if isempty(cuts), T.TRACK_ID = T.ORIG_TRACK_ID; return; end
-        T = sortrows(T, {'ORIG_TRACK_ID','FRAME'});
-        cutAfter = [cuts.afterSpotId]; cutNew = [cuts.newId];
-        % Read the chain boundary from ORIG (untouched) and write into a SEPARATE vector. Testing
-        % out(i)~=out(i-1) instead would compare against a value this loop had already overwritten:
-        % one spot past a cut the two look equal, and one spot after that the original id reappears
-        % and resets cur — so exactly one localization moved to the new fragment.
-        orig = T.ORIG_TRACK_ID; sid = T.SPOT_ID;
-        out = orig; cur = orig(1);
-        for i = 1:numel(orig)
-            if i > 1 && orig(i) ~= orig(i-1), cur = orig(i); end  % new original chain
-            out(i) = cur;
-            j = find(cutAfter == sid(i), 1);
-            if ~isempty(j), cur = cutNew(j); end                  % the link LEAVING this spot is cut
-        end
-        T.TRACK_ID = out;
+        % Rebuild TRACK_ID from the ORIGINAL ids plus a cut list (spt_curate_ops). Shared by the
+        % interactive path and the batch so the two cannot drift apart — the batch re-derives its
+        % table from the XML on disk and would otherwise re-introduce the mislinkage.
+        T = spt_curate_ops('cuts', T, cuts);
     end
 
     function ok = do_cut(afterSpotId)
@@ -1125,118 +1104,12 @@ end
         if isfield(c,'dens_stat') && isgraphics(c.dens_stat), st = c.dens_stat.Value; end
     end
 
-    function tf = density_use_cloud()
-        % Always. Crowding is "how many molecules were physically near this one", and the tracker's
-        % success at linking them has nothing to do with that. Kept as a function rather than
-        % inlining `true` so the call sites still read as a question with one answer.
-        tf = true;
-    end
-
-    function [CF, CX, CY] = density_source(spots_t, cloud)
-        % Which detections count as neighbours. The whole cloud by default: an untracked blink still
-        % crowds the field and still confuses the linker, and it is what you actually see on screen.
-        % The cloud is passed in rather than read from S, because the batch measures cells that are
-        % NOT the one currently open — reading S.cloud there would score every cell in the run
-        % against the open cell's field.
-        if density_use_cloud() && ~isempty(cloud)
-            CF = cloud(:,1); CX = cloud(:,2); CY = cloud(:,3);
-        else
-            CF = spots_t.FRAME; CX = spots_t.X_um; CY = spots_t.Y_um;
-        end
-    end
-
-    function d = local_density(tf, tx, ty, cf, cx, cy, R)
-        % Neighbours within R, in the same frame, for every spot in (tf,tx,ty), counted against the
-        % cloud (cf,cx,cy). Both sides are bucketed by frame once and walked together — the previous
-        % version ran find(FRAME==f) inside a loop over frames, which is O(frames x spots) and on this
-        % cell alone was 5,981 x 73,994 element comparisons before any distance was computed.
-        d = zeros(numel(tf),1);
-        if isempty(tf) || isempty(cf), return; end
-        [cfs, oc] = sort(cf(:)); cxs = cx(oc); cys = cy(oc);
-        cs = [1; find(diff(cfs))+1]; ce = [cs(2:end)-1; numel(cfs)]; cfr = cfs(cs);
-        [tfs, ot] = sort(tf(:)); txs = tx(ot); tys = ty(ot);
-        ts = [1; find(diff(tfs))+1]; te = [ts(2:end)-1; numel(tfs)]; tfr = tfs(ts);
-        [hit, loc] = ismember(tfr, cfr);
-        ds = zeros(numel(tfs),1);
-        for g = 1:numel(tfr)
-            if ~hit(g), continue; end
-            ti = ts(g):te(g); ci = cs(loc(g)):ce(loc(g));
-            if numel(ci) < 2, continue; end
-            D = pdist2([txs(ti) tys(ti)], [cxs(ci) cys(ci)]);
-            % every tracked spot is itself in the cloud, so one of those distances is its own zero
-            ds(ti) = max(sum(D <= R, 2) - 1, 0);
-        end
-        d(ot) = ds;
-    end
-
     function tm = compute_metrics_from_spots(spots_t, cloud)
+        % Per-track crowding, step spread, largest jump and confinement (spt_curate_ops, which the
+        % batch calls too). Crowding counts the WHOLE localization cloud within R in the same frame:
+        % the open cell's cloud here, each batch cell's own cloud there.
         if nargin < 2, cloud = S.cloud; end        % interactive path: the open cell's own cloud
-        % Per-spot local density: how many OTHER detections share this spot's frame within radius R.
-        %
-        % Two things here used to make this metric nearly useless, both measured on the WithER cell:
-        %   · R was the LINKING radius (0.8 µm). At that radius 73% of tracks had a max density of 0
-        %     and the largest value in the whole cell was 2 — the filter could only ever say 0, 1 or 2,
-        %     which is why one slider position kept 838 tracks and the next kept 835. R is now its own
-        %     spinner, defaulting to 2 µm, where the same cell spreads over 0-8.
-        %   · Only TRACKED spots were counted. The cell holds 220,401 detections but only 73,994 in
-        %     surviving tracks, so two thirds of what you can see in the field of view — every blink,
-        %     every spot too short-lived to track — was invisible to the crowding measure. It now
-        %     counts the whole localization cloud by default.
-        %
-        % Per track the statistic is selectable, because MAX and MEAN answer different questions:
-        %   max  — the worst single frame. "Did this track ever risk a mislinkage?" Saturates: on the
-        %          reference cell the median max is 2 for every track-length class, so it separates
-        %          poorly.
-        %   mean — time-averaged over the track's own lifetime. "Is this track sitting in a crowded
-        %          REGION?" This is the one that discriminates (median 0.62 / 0.54 / 0.36 across
-        %          short / mid / long tracks) and the one to use to avoid crowded regions.
-        % Plus displacement variance, the max single-step jump, and confinement.
-        R = metric_R();
-        [CF, CX, CY] = density_source(spots_t, cloud);
-        dens_v = local_density(spots_t.FRAME, spots_t.X_um, spots_t.Y_um, CF, CX, CY, R);
-        spots_t.LOCAL_DENSITY = dens_v;
-
-        % ONE sort, then walk contiguous per-track blocks of plain numeric arrays.
-        %
-        % This loop used to be
-        %     r = sortrows(spots_t(spots_t.TRACK_ID==track_ids(ti),:),'FRAME')
-        % per track — a logical mask over EVERY row of the spots table plus a sortrows, inside a
-        % loop over every track. It is the same shape that made ⚠ Next track slow, and it is the
-        % worse of the two because it runs on every load, every cut, every crowding-parameter change
-        % and once per cell in a batch. Measured on the WithER cell (194k rows in tracks, 12,556
-        % tracks) that shape costs 9.9 s; sorting once and slicing arrays costs ~0.05 s.
-        spots_t = sortrows(spots_t, {'TRACK_ID','FRAME'});
-        tidv = spots_t.TRACK_ID;
-        [track_ids, ia] = unique(tidv, 'stable');           % sorted, so ia are the block starts
-        n_t = numel(track_ids);
-        st_ = ia(:); en_ = [st_(2:end)-1; numel(tidv)];
-        X = spots_t.X_um; Y = spots_t.Y_um; F = spots_t.FRAME;
-        Q = spots_t.QUALITY; LD = spots_t.LOCAL_DENSITY;
-        useMax = strcmp(density_stat(),'max');
-        TRACK_ID=track_ids; n_spots=zeros(n_t,1); x_mean=zeros(n_t,1); y_mean=zeros(n_t,1);
-        frame_start=zeros(n_t,1); frame_end=zeros(n_t,1); mean_quality=zeros(n_t,1);
-        mean_local_density=zeros(n_t,1);
-        disp_variance=nan(n_t,1); max_step_um=nan(n_t,1); confinement=nan(n_t,1);
-        for ti=1:n_t
-            r = st_(ti):en_(ti);
-            xs = X(r); ys = Y(r); fs = F(r);
-            n_spots(ti)=numel(r); x_mean(ti)=mean(xs); y_mean(ti)=mean(ys);
-            frame_start(ti)=min(fs); frame_end(ti)=max(fs);
-            mean_quality(ti)=mean(Q(r),'omitnan');
-            if useMax
-                mean_local_density(ti) = max(LD(r),[],'omitnan');   % worst single frame
-            else
-                mean_local_density(ti) = mean(LD(r),'omitnan');     % time-averaged crowding
-            end
-            if numel(r)>=2
-                dx=diff(xs); dy=diff(ys); d=sqrt(dx.^2+dy.^2);
-                disp_variance(ti)=var(d); max_step_um(ti)=max(d);
-                e2e=sqrt((xs(end)-xs(1))^2+(ys(end)-ys(1))^2); pl=sum(d);
-                if pl>0, confinement(ti)=e2e/pl; end
-            end
-        end
-        tm = table(TRACK_ID,n_spots,x_mean,y_mean,frame_start,frame_end,mean_quality, ...
-            mean_local_density,disp_variance,max_step_um,confinement);
+        tm = spt_curate_ops('metrics', spots_t, cloud, metric_R(), density_stat());
     end
 
     function on_param_change()
@@ -1449,15 +1322,15 @@ end
 
     function keep = ids_from_abs_thresh(tm)
         % The single source of truth for the keep/reject decision from the absolute
-        % thresholds (Max disp var, Max density, jump gate). Used by both the interactive
-        % filter and the batch, so single-file and batch are guaranteed identical.
-        keep = true(height(tm),1);
-        keep = keep & (isnan(tm.disp_variance)      | tm.disp_variance      <= c.max_dv.Value);
-        keep = keep & (isnan(tm.mean_local_density) | tm.mean_local_density <= c.max_dn.Value);
-        if isfield(c,'reject_jumps') && isgraphics(c.reject_jumps) && c.reject_jumps.Value ...
-                && ismember('max_step_um',tm.Properties.VariableNames)
-            keep = keep & (isnan(tm.max_step_um) | tm.max_step_um <= tool1_gap());
-        end
+        % thresholds (Max disp var, Max density, jump gate). The batch passes the same values to
+        % the same spt_curate_ops, so single-file and batch are guaranteed identical.
+        [dv, dn, jOn, jUm] = batch_thresholds();
+        keep = spt_curate_ops('keep', tm, dv, dn, jOn, jUm);
+    end
+
+    function [dv, dn, jOn, jUm] = batch_thresholds()
+        dv = c.max_dv.Value; dn = c.max_dn.Value; jUm = tool1_gap();
+        jOn = isfield(c,'reject_jumps') && isgraphics(c.reject_jumps) && c.reject_jumps.Value;
     end
 
     function setpl(h, txt, p, vals, unit, fmt)
@@ -1472,31 +1345,9 @@ end
     end
 
     function tf = same_file_(a, b)
-        % Would writing to `a` destroy `b`? Compares the two paths as the filesystem sees them, so a
-        % relative out-dir, a trailing slash or a symlinked tracks/ folder cannot slip a write past
-        % the check. Used to refuse any export that would land on the file it just read.
-        tf = false;
-        if isempty(a) || isempty(b), return; end
-        tf = strcmp(canon_(a), canon_(b));
-    end
-
-    function p = canon_(p)
-        % Resolve to an absolute, symlink-free path. The file need not exist yet (the output usually
-        % does not), so resolve the FOLDER — which does — and re-attach the name.
-        [d,n,e] = fileparts(char(p));
-        if isempty(d), d = pwd; end
-        try
-            r = char(java.io.File(d).getCanonicalPath());
-            if ~isempty(r), d = r; end
-        catch
-            % no JVM (-nojvm / headless): fall back to the un-resolved absolute path
-            if ~isAbsolute_(d), d = fullfile(pwd, d); end
-        end
-        p = fullfile(d, [n e]);
-    end
-
-    function tf = isAbsolute_(d)
-        tf = startsWith(d, filesep) || ~isempty(regexp(d, '^[A-Za-z]:[\\/]', 'once'));
+        % Would writing to `a` destroy `b`? (spt_curate_ops: compares the paths as the filesystem
+        % sees them.) Used to refuse any export that would land on the file it just read.
+        tf = spt_curate_ops('samefile', a, b);
     end
 
     function do_apply_filter()
@@ -2699,17 +2550,8 @@ end
     end
 
     function export_cloud(inCsv, good_ids, outCsv)
-        % Write EVERY detection from inCsv, keeping TRACK_ID only for tracks in good_ids (blank for
-        % dropped / untracked) — preserves the localization cloud (Tool 1's "all detections" rule).
-        T = readtable(inCsv);
-        if ~ismember('TRACK_ID', T.Properties.VariableNames)
-            copyfile(inCsv, outCsv); return;
-        end
-        tid = T.TRACK_ID; if ~isnumeric(tid), tid = str2double(string(tid)); end
-        keep = ismember(tid, good_ids);
-        s = strings(height(T),1); s(keep) = string(tid(keep));   % kept -> id; others -> "" (blank)
-        T.TRACK_ID = s;
-        writetable(T, outCsv);
+        % Every detection from inCsv, TRACK_ID kept only for good_ids (spt_curate_ops).
+        spt_curate_ops('cloud', inCsv, good_ids, outCsv);
     end
 
     function ok = do_export(silent)
@@ -2919,6 +2761,7 @@ end
             try, dlg = uiprogressdlg(hFig,'Title','Batch filter','Message','Starting…', ...
                     'Cancelable','on','Value',0); catch, dlg=[]; end
         end
+        S.batchDlg = dlg;     % batch_status / batch_done move this bar as the cells finish
         dlgGuard = onCleanup(@() closeIfValid(dlg)); %#ok<NASGU>   % never leave the bar stuck open
         setBusy(true, c.batch_btn, '⏳ batch running…');
         bGuard = onCleanup(@() setBusy(false, c.batch_btn)); %#ok<NASGU>
@@ -2942,225 +2785,38 @@ end
             'med_dn_all',{},'med_dn_kept',{},...
             'removed_ids',{});
 
+        % One item per cell. spt_curate_batch_cell is a plain function (the same spt_curate_ops steps
+        % the open cell uses), so the cells run on parallel workers when the Parallel Computing
+        % Toolbox is there, one after another otherwise (spt_par_map). Each cell writes only its own
+        % files; the report rows are gathered in file order whichever finishes first.
+        P0 = struct('outDir', out_dir, 'exportSuffix', S.exportSuffix, 'preserveCloud', S.preserveCloud, ...
+            'maxDv', thr_dv, 'maxDn', thr_dn, 'jumpOn', jump_on, 'jumpUm', thr_jump, ...
+            'R', metric_R(), 'stat', density_stat(), 'manualKeep', [], 'manualReject', [], 'cuts', []);
+        args = cell(1, n_files);
         for fi = 1:n_files
-            info     = S.file_list{fi};
-            xml_path = info{1};
-            csv_path = info{2};
-            base_nm  = info{3};
-            blt_path = info{4};
-
-            c.status.Text = sprintf('[%d/%d] %s', fi, n_files, base_nm);
-            if ~isempty(dlg) && isvalid(dlg)
-                if dlg.CancelRequested
-                    c.status.Text = sprintf('Batch cancelled after %d/%d files.', fi-1, n_files);
-                    close(dlg); return
-                end
-                dlg.Value = (fi-1)/n_files;
-                dlg.Message = sprintf('[%d/%d]  %s', fi, n_files, base_nm);
+            info = S.file_list{fi}; P = P0; key = man_key(info{3});
+            if isKey(S.manual_by_cell, key)
+                mm = S.manual_by_cell(key); P.manualKeep = mm.keep(:); P.manualReject = mm.reject(:);
             end
-            drawnow;
-
-            try
-                % Load spots
-                spots = readtable(csv_path,'TextType','string');
-                spots = spots(~isnan(spots.SPOT_ID) & ~isnan(spots.FRAME),:);
-                if ismember('TRACK_ID',spots.Properties.VariableNames)
-                    spots_j = removevars(spots,'TRACK_ID');
-                else
-                    spots_j = spots;
-                end
-                spots_j.SPOT_ID = double(spots_j.SPOT_ID);
-                spots_j.FRAME   = double(spots_j.FRAME);
-                spots_j.X_um    = double(spots_j.X_um);
-                spots_j.Y_um    = double(spots_j.Y_um);
-
-                % Parse XML
-                xdoc_b  = xmlread(xml_path);
-                root_b  = xdoc_b.getDocumentElement();
-                fi_val  = str2double(root_b.getAttribute('frameInterval'));
-                if isnan(fi_val)||fi_val==0, fi_val=1; end
-
-                tnodes_b = xdoc_b.getElementsByTagName('Track');
-                n_tr_b   = tnodes_b.getLength();
-                if n_tr_b==0, continue, end
-
-                tids_b=[]; sids_b=[];
-                for ti=0:n_tr_b-1
-                    tn_b = tnodes_b.item(ti);
-                    tid_b= str2double(tn_b.getAttribute('TRACK_ID'));
-                    sn_b = tn_b.getElementsByTagName('Spot');
-                    for si=0:sn_b.getLength()-1
-                        tids_b(end+1,1)=tid_b;
-                        sids_b(end+1,1)=str2double(sn_b.item(si).getAttribute('SPOT_ID'));
-                    end
-                end
-                tdf_b = table(tids_b,sids_b,'VariableNames',{'TRACK_ID','SPOT_ID'});
-                spots_t_b = outerjoin(tdf_b,spots_j,'Keys','SPOT_ID',...
-                    'MergeKeys',true,'Type','left');
-                spots_t_b = spots_t_b(~isnan(spots_t_b.FRAME),:);
-                spots_t_b = sortrows(spots_t_b,{'TRACK_ID','FRAME'});
-
-                % Re-apply this cell's link cuts BEFORE the metrics, so the batch measures the repaired
-                % chains — not the mislinked ones the tracker wrote. Without this a cut made by hand
-                % would be silently undone by any batch run, the way manual keeps once were.
-                ncut_b = 0;
-                if isKey(S.cuts_by_cell, man_key(base_nm))
-                    rc = S.cuts_by_cell(man_key(base_nm)); ncut_b = numel(rc.cuts);
-                    if ncut_b > 0
-                        spots_t_b = apply_cuts_to(spots_t_b, rc.cuts);
-                        spots_t_b = sortrows(spots_t_b,{'TRACK_ID','FRAME'});
-                    end
-                end
-
-                % Crowding + motion metrics — SAME function as the interactive filter, at the same
-                % radius and statistic. The cloud is THIS cell's, built from the CSV just read: the
-                % crowding measure counts every detection in the field, not only the tracked ones.
-                okb_ = isfinite(spots_j.FRAME) & isfinite(spots_j.X_um) & isfinite(spots_j.Y_um);
-                cloud_b = [spots_j.FRAME(okb_), spots_j.X_um(okb_), spots_j.Y_um(okb_)];
-                tm_b        = compute_metrics_from_spots(spots_t_b, cloud_b);
-                track_ids_b = tm_b.TRACK_ID;
-                n_tb        = height(tm_b);
-                mean_dn_b   = tm_b.mean_local_density; % worst-case (max) density per track
-                disp_var_b  = tm_b.disp_variance;
-
-                % Apply the SAME absolute thresholds the interactive Curate filter uses — via
-                % the shared helper, so batch == what you saw on the tuning cell.
-                keep_mask    = ids_from_abs_thresh(tm_b);
-                good_ids_b   = track_ids_b(keep_mask);
-                % ...then re-apply THIS cell's manual keep/reject on top. A batch run must never
-                % silently overrule a decision the user made by hand; it previously ignored them
-                % entirely, so reviewing a cell and then batching threw that work away.
-                mk = []; mr = [];
-                if isKey(S.manual_by_cell, man_key(base_nm))
-                    mm = S.manual_by_cell(man_key(base_nm)); mk = mm.keep(:); mr = mm.reject(:);
-                end
-                nman_b = numel(mk) + numel(mr);
-                if nman_b > 0
-                    good_ids_b = union(setdiff(good_ids_b, mr), intersect(mk, track_ids_b));
-                    good_ids_b = good_ids_b(:);
-                end
-                removed_ids_b = setdiff(track_ids_b, good_ids_b);
-
-                % Export the filtered custom XML under the SAME suffix the interactive export uses.
-                % This was hardcoded '_tracks_filtered.xml': in Tool 2 (readPrefer='filtered',
-                % exportSuffix='curated') the batch reads Tool 1's _tracks_filtered.xml and, with the
-                % out-dir box defaulting to that same tracks/ folder, wrote straight back over its own
-                % input — Tool 1's tracking output replaced by the twice-filtered result, unrecoverably.
-                xmlOut = fullfile(out_dir,[base_nm '_tracks_' S.exportSuffix '.xml']);
-                if same_file_(xmlOut, xml_path)
-                    clog('   %s: SKIPPED — output would overwrite the input (%s).', base_nm, xmlOut);
-                    continue;
-                end
-                fid_x = fopen(xmlOut,'w');
-                fprintf(fid_x,'<?xml version="1.0" encoding="UTF-8"?>\n');
-                fprintf(fid_x,'<Tracks nTracks="%d" frameInterval="%.6f" spaceUnit="%s" timeUnit="%s">\n',...
-                    numel(good_ids_b), fi_val,...
-                    char(root_b.getAttribute('spaceUnit')),...
-                    char(root_b.getAttribute('timeUnit')));
-                % Emitted from the (cut-aware) spot table, not from the input DOM: after a link cut the
-                % kept ids include minted fragment ids that match no <Track> node, so walking the DOM
-                % would drop every repaired track without a word.
-                for gi = 1:numel(good_ids_b)
-                    trb = sortrows(spots_t_b(spots_t_b.TRACK_ID==good_ids_b(gi),:),'FRAME');
-                    if height(trb)==0, continue, end
-                    fprintf(fid_x,'  <Track TRACK_ID="%d" N_SPOTS="%d">\n', good_ids_b(gi), height(trb));
-                    for si = 1:height(trb)
-                        fprintf(fid_x,'    <Spot SPOT_ID="%d" FRAME="%d" T="%.6f" X="%.6f" Y="%.6f" Z="0.0"/>\n',...
-                            trb.SPOT_ID(si), trb.FRAME(si), trb.FRAME(si)*fi_val, trb.X_um(si), trb.Y_um(si));
-                    end
-                    fprintf(fid_x,'  </Track>\n');
-                end
-                fprintf(fid_x,'</Tracks>\n'); fclose(fid_x);
-
-                % Export builtin XML if available. Its <particle> nodes are matched to tracks BY
-                % POSITION, so a link cut (which changes the track count) invalidates the mapping —
-                % skip rather than write a mis-assigned file.
-                if ncut_b > 0 && ~isempty(blt_path) && isfile(blt_path)
-                    clog('   %s: builtin XML skipped — %d link cut(s) change the particle order.', base_nm, ncut_b);
-                elseif ~isempty(blt_path) && isfile(blt_path)
-                    blt_doc   = xmlread(blt_path);
-                    blt_root  = blt_doc.getDocumentElement();
-                    parts_b   = blt_doc.getElementsByTagName('particle');
-                    sorted_all_b  = sort(track_ids_b);
-                    bltOut = fullfile(out_dir,[base_nm '_tracks_builtin_' S.exportSuffix '.xml']);
-                    if same_file_(bltOut, blt_path)
-                        clog('   %s: builtin XML skipped — would overwrite the input.', base_nm);
-                        bltOut = '';
-                    end
-                  if ~isempty(bltOut)
-                    fid_b2 = fopen(bltOut,'w');
-                    fprintf(fid_b2,'<?xml version="1.0" encoding="UTF-8"?>\n');
-                    fprintf(fid_b2,'<Tracks nTracks="%d" spaceUnits="%s" frameInterval="%s" timeUnits="%s">\n',...
-                        numel(good_ids_b),...
-                        char(blt_root.getAttribute('spaceUnits')),...
-                        char(blt_root.getAttribute('frameInterval')),...
-                        char(blt_root.getAttribute('timeUnits')));
-                    for pi=0:parts_b.getLength()-1
-                        if pi>=numel(sorted_all_b), break, end
-                        if ~ismember(sorted_all_b(pi+1),good_ids_b), continue, end
-                        part_b = parts_b.item(pi);
-                        dets_b = part_b.getElementsByTagName('detection');
-                        fprintf(fid_b2,'  <particle nSpots="%d">\n',dets_b.getLength());
-                        for di=0:dets_b.getLength()-1
-                            det_b=dets_b.item(di);
-                            fprintf(fid_b2,'    <detection t="%s" x="%s" y="%s" z="%s"/>\n',...
-                                char(det_b.getAttribute('t')),char(det_b.getAttribute('x')),...
-                                char(det_b.getAttribute('y')),char(det_b.getAttribute('z')));
-                        end
-                        fprintf(fid_b2,'  </particle>\n');
-                    end
-                    fprintf(fid_b2,'</Tracks>\n'); fclose(fid_b2);
-                  end
-                end
-
-                % Spots CSV + track metrics — the interactive export writes both and the batch wrote
-                % neither, so a batch-only run produced tracks with no localization data beside them:
-                % TrackImporter_direct then found no matching _spots_<suffix>.csv and silently built
-                % the TrackStruct with no intensities, no MITO_DIST_UM and no ER_DIST_UM.
-                spotsOut_b = fullfile(out_dir,[base_nm '_spots_' S.exportSuffix '.csv']);
-                if same_file_(spotsOut_b, csv_path)
-                    clog('   %s: spots CSV skipped — would overwrite the input.', base_nm);
-                elseif S.preserveCloud
-                    export_cloud(csv_path, good_ids_b, spotsOut_b);   % every detection, TRACK_ID blanked
-                else
-                    sk = spots_t_b(ismember(spots_t_b.TRACK_ID, good_ids_b),:);
-                    sk = removevars(sk, intersect({'LOCAL_DENSITY'}, sk.Properties.VariableNames));
-                    writetable(sk, spotsOut_b);
-                end
-                tmk = tm_b; tmk.KEEP = ismember(tmk.TRACK_ID, good_ids_b);
-                writetable(tmk, fullfile(out_dir,[base_nm '_track_metrics.csv']));
-
-                % Export filter log CSV (thresholds are the absolute cutoffs applied to all files)
-                fid_l = fopen(fullfile(out_dir,[base_nm '_filter_log.csv']),'w');
-                fprintf(fid_l,'track_id,status,max_disp_var,max_density,disp_variance,local_density\n');
-                for ti2=1:n_tb
-                    tid_b = track_ids_b(ti2);
-                    st_b  = 'kept'; if ~ismember(tid_b,good_ids_b), st_b='removed'; end
-                    fprintf(fid_l,'%d,%s,%.4f,%.1f,%.4f,%.1f\n',...
-                        tid_b, st_b, thr_dv, thr_dn,...
-                        disp_var_b(ti2), mean_dn_b(ti2));
-                end
-                fclose(fid_l);
-
-                % Record for HTML report
-                r_struct.base        = base_nm;
-                r_struct.n_total     = n_tb;
-                r_struct.n_kept      = numel(good_ids_b);
-                r_struct.n_removed   = numel(removed_ids_b);
-                r_struct.med_dv_all  = median(disp_var_b,'omitnan');
-                r_struct.med_dv_kept = median(disp_var_b(keep_mask),'omitnan');
-                r_struct.med_dn_all  = median(mean_dn_b,'omitnan');
-                r_struct.med_dn_kept = median(mean_dn_b(keep_mask),'omitnan');
-                r_struct.removed_ids = removed_ids_b';
-                batch_results(end+1)  = r_struct; %#ok
-
-                clog('   %s · %d -> %d kept (%d rejected)%s%s', base_nm, n_tb, numel(good_ids_b), ...
-                    numel(removed_ids_b), tern_(nman_b>0, sprintf(' · %d manual', nman_b), ''), ...
-                    tern_(ncut_b>0, sprintf(' · %d cut', ncut_b), ''));
-            catch ME
-                clog('   %s: ERROR — %s', base_nm, ME.message);
-                warning('Batch filter failed on %s: %s', base_nm, ME.message);
-            end
+            if isKey(S.cuts_by_cell, key), P.cuts = S.cuts_by_cell(key).cuts; end
+            args{fi} = {info, P};
+        end
+        names = cellfun(@(f) f{3}, S.file_list, 'uni', 0);
+        po = struct('nOut', 3, 'gbPerWorker', 3, 'status', @batch_status, 'progress', @batch_done, ...
+            'cancel', @() ~isempty(dlg) && isvalid(dlg) && dlg.CancelRequested);
+        [res, pinfo] = spt_par_map(@spt_curate_batch_cell, args, po);
+        if pinfo.cancelled
+            c.status.Text = sprintf('Batch cancelled after %d/%d files.', sum(pinfo.done), n_files);
+            clog('   ✖ batch cancelled after %d/%d files (the finished cells'' files are written)', ...
+                sum(pinfo.done), n_files);
+            if ~isempty(dlg) && isvalid(dlg), close(dlg); end
+            return
+        end
+        for fi = 1:n_files
+            if isempty(res{fi}), continue; end
+            [rec, ~, er] = res{fi}{:};
+            if ~isempty(er), warning('Batch filter failed on %s: %s', names{fi}, er); end
+            if ~isempty(rec), batch_results(end+1) = rec; end %#ok<AGROW>
         end
 
         % Write HTML report — but never blank a good one.
@@ -3190,6 +2846,27 @@ end
         refresh_cell_list();   % ✓ every cell the batch wrote into the Export folder
         c.status.Text = sprintf('✔ Batch done: %d files in %s. Report: %s', n_files, hms_(toc(tBatch)), html_path);
         c.status.FontColor = [0.15 0.50 0.20];
+    end
+
+    function batch_status(msg)
+        % "Starting 6 parallel workers…" and the like, from spt_par_map
+        c.status.Text = msg;
+        if ~isempty(S.batchDlg) && isvalid(S.batchDlg), S.batchDlg.Message = msg; end
+        drawnow limitrate;
+    end
+
+    function batch_done(d, n, k, res)
+        % A batch cell finished (in finishing order): its log lines, and the bar.
+        nm = S.file_list{k}{3};
+        if iscell(res) && numel(res) >= 2
+            lg = res{2}; for q = 1:numel(lg), clog('%s', lg{q}); end
+        end
+        c.status.Text = sprintf('[%d/%d] done %s', d, n, nm);
+        if ~isempty(S.batchDlg) && isvalid(S.batchDlg)
+            S.batchDlg.Value = d/n;
+            S.batchDlg.Message = sprintf('%d of %d cells done (last: %s)', d, n, nm);
+        end
+        drawnow limitrate;
     end
 
     % ---- HTML report writer ----------------------------------

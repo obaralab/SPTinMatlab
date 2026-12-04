@@ -1650,11 +1650,52 @@ try, spt_ui_white(fig); catch, end
         [~, b] = fileparts(char(f));
     end
 
+    function setLbl(h, m)
+        if ~isempty(h) && isgraphics(h), h.Text = m; drawnow limitrate; end
+    end
+
+    function prefetchOccupancy(mdir)
+        % The cells whose MIPs are missing and whose occupancy is not cached yet: read their mask
+        % stacks (seg_occupancy, ~1-2 s a stack) on parallel workers, all at once, and fill the
+        % cache that occupancyFor reads. The same numbers as reading them one at a time.
+        todo = {}; segs = {};
+        cached = {densCache.base};
+        for k = 1:numel(buildTracks)
+            b = char(buildTracks(k).file);
+            prefix = regexprep(b, '_spt\d+$', '', 'ignorecase');
+            if isfile(fullfile(mdir, [prefix '_mito_mip.tif'])) && isfile(fullfile(mdir, [prefix '_er_mip.tif'])), continue; end
+            if any(strcmp(cached, b)) || any(strcmp(todo, b)), continue; end
+            ov = resolveOverlay(b);
+            m = ''; e = '';
+            if ~isempty(ov.mito) && isfile(ov.mito), m = ov.mito; end
+            if ~isempty(ov.er)   && isfile(ov.er),   e = ov.er;   end
+            todo{end+1} = b; segs{end+1} = {m, e}; %#ok<AGROW>
+        end
+        if numel(todo) < 2, return; end                          % one cell: occupancyFor reads it as before
+        args = {};
+        for k = 1:numel(segs), for j = 1:2, if ~isempty(segs{k}{j}), args{end+1} = {segs{k}{j}}; end, end, end %#ok<AGROW>
+        if isempty(args), return; end
+        lblCS.Text = sprintf('Preparing ER support: reading %d mask stack(s)…', numel(args)); drawnow;
+        res = spt_par_map(@seg_occupancy, args, struct('gbPerWorker', 2, ...
+            'status', @(m) setLbl(lblCS, m), ...
+            'progress', @(d, n, ~) setLbl(lblCS, sprintf('Preparing ER support: %d of %d mask stacks read…', d, n))));
+        q = 0;
+        for k = 1:numel(todo)
+            s = struct('mito',[],'er',[]); f = {'mito','er'};
+            for j = 1:2
+                if isempty(segs{k}{j}), continue; end
+                q = q + 1; s.(f{j}) = res{q};
+            end
+            densCache(end+1) = struct('base', todo{k}, 'occ', s); %#ok<AGROW>
+        end
+    end
+
     function mdir = ensureMips(anaDir)
         % Write small max-occupancy MIPs (one per cell) that cs_identify loads for its mito/ER overlay,
         % so it never reads the full seg stack on open. Names follow the picker's {prefix} pattern
         % (base with the _spt<n> channel token stripped). Reuses the cached whole-movie occupancy.
         mdir = fullfile(anaDir,'mips'); if ~isfolder(mdir), try, mkdir(mdir); catch, end, end
+        prefetchOccupancy(mdir);                                 % every missing cell's, on parallel workers
         for k = 1:numel(buildTracks)
             base = char(buildTracks(k).file);
             prefix = regexprep(base, '_spt\d+$', '', 'ignorecase');
@@ -5141,7 +5182,8 @@ try, spt_ui_white(fig); catch, end
             % Prefer='raw' is a benign placeholder so the auto-detect doesn't error; Pattern overrides it.
             Tracks = build_trackstruct(tracksDir, 'Prefer', 'raw', 'Pattern', pat, 'TimeUnit', tu, 'Save', false, ...
                 'Calib', calibForBuild(), ...
-                'Verbose', false, 'ProgressFcn', @(i,n,name) setBuild(sprintf('Building %d/%d: %s (MSD)…', i, n, name),[0.2 0.4 0.5]));
+                'Verbose', false, 'StatusFcn', @(m) setBuild(m,[0.2 0.4 0.5]), ...
+                'ProgressFcn', @(i,n,name) setBuild(sprintf('Built %d of %d cells (last: %s)…', i, n, name),[0.2 0.4 0.5]));
         catch ME
             setBuild(['Build failed: ' ME.message],[0.75 0.1 0.1]); return;
         end

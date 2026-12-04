@@ -76,7 +76,9 @@ p.addParameter('AttachCSV',true);
 p.addParameter('Save',true);
 p.addParameter('Verbose',true);
 p.addParameter('IncludeFiles',{});  % only build these cell bases ({}=all) — session selection
-p.addParameter('ProgressFcn',[]);   % @(i,nFiles,name) forwarded to TrackImporter_direct
+p.addParameter('ProgressFcn',[]);   % @(nDone,nFiles,name) forwarded to TrackImporter_direct
+p.addParameter('Parallel','auto');  % 'auto' | true | false: cells on parallel workers (forwarded)
+p.addParameter('StatusFcn',[]);     % @(msg) "Starting parallel workers…" (forwarded)
 p.addParameter('Calib',struct());    % project-level calibration; each cell falls back to it
 p.addParameter('Pattern','',@ischar);  % explicit XML glob (overrides Prefer) — e.g. dual-colour '*_ch24_spt_tracks.xml'
 p.parse(varargin{:});
@@ -153,6 +155,8 @@ Tracks = TrackImporter_direct(inputDir, ...
     'Verbose',    opt.Verbose, ...
     'IncludeFiles',opt.IncludeFiles, ...
     'ProgressFcn',opt.ProgressFcn, ...
+    'Parallel',   opt.Parallel, ...
+    'StatusFcn',  opt.StatusFcn, ...
     'Calib',      opt.Calib);
 
 if opt.Verbose
