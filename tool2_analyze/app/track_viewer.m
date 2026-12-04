@@ -147,9 +147,9 @@ else
     try, parent.DeleteFcn = @(~,~) do_pause(); catch, end  % stop playback timer if the host closes
 end
 
-% 3-column top-level grid
-gl = uigridlayout(container,[1 3],...
-    'ColumnWidth',{322,'1x',340},...
+% top-level grid: controls | overview | track list | selected track
+gl = uigridlayout(container,[1 4],...
+    'ColumnWidth',{322,'1x',262,340},...
     'Padding',[6 6 6 6],'ColumnSpacing',6,...
     'BackgroundColor',[0.95 0.95 0.95]);
 
@@ -199,10 +199,13 @@ c.prev_btn = half_btn(lg,row,1,'< Prev',[0.8 0.8 0.8],[0 0 0]);
 c.next_btn = half_btn(lg,row,2,'Next >',[0.8 0.8 0.8],[0 0 0]);
 c.prev_btn.ButtonPushedFcn = @(~,~) nav_file(-1);
 c.next_btn.ButtonPushedFcn = @(~,~) nav_file(+1);
+% Any cell in one pick, not only the neighbours. Each item reads "3/16 ✓ <cell>"; the ✓ marks a cell
+% whose curated pair is already in the Export folder (see refresh_cell_list).
 row=row+1;
-c.file_lbl = uilabel(lg,'Text','—','FontSize',8,...
-    'FontColor',[0.3 0.3 0.3],'WordWrap','on','HorizontalAlignment','center');
-c.file_lbl.Layout.Row = row; c.file_lbl.Layout.Column = [1 2];
+c.cell_dd = uidropdown(lg,'Items',{'—'},'ItemsData',{0},'Value',0,'FontSize',9, ...
+    'Tooltip','Jump to any cell. ✓ = its curated tracks are already exported. Prev / Next still step one at a time.', ...
+    'ValueChangedFcn',@(s,~) goto_file(s.Value));
+c.cell_dd.Layout.Row = row; c.cell_dd.Layout.Column = [1 2];
 
 
 % ---- The overlay controls live HERE, near the top, because they are used constantly while
@@ -578,10 +581,32 @@ ax_hdn.FontSize=8; hold(ax_hdn,'on'); box(ax_hdn,'on');
 ax_hdn.Title.String='Local density distribution';
 
 % ============================================================
+% TRACK LIST — every track the Show filter allows, to click (as in Tool 1)
+% ============================================================
+% The Overview draws a random sample of at most "Max drawn" tracks, so a track could only be reached
+% by reshuffling until it turned up. The list holds them ALL (All / Kept / Rejected, from Show), the
+% longest first. Click a row to select the track; the arrow keys then walk the list. A header sorts.
+tlp = uipanel(gl,'Title','Tracks');
+tlp.Layout.Column = 3;
+tlg = uigridlayout(tlp,[2 1],'RowHeight',{30,'1x'},'Padding',[4 4 4 4],'RowSpacing',3);
+c.trk_lbl = uilabel(tlg,'Text','click a row to select · ↑↓ to walk · header sorts', ...
+    'FontSize',9,'FontColor',[0.45 0.45 0.45],'WordWrap','on');
+% Data is a CELL array, not a table: ColumnFormat (two decimals for crowd and jump) is ignored for a
+% table, which showed 0.0300.
+c.trk_tbl = uitable(tlg,'ColumnName',{'ID','','len','crowd','jump'},'ColumnSortable',true, ...
+    'ColumnFormat',{'numeric','char','numeric','bank','bank'}, ...
+    'ColumnWidth',{40,24,46,62,'1x'},'RowName',{},'SelectionType','row','Multiselect','off', ...
+    'FontSize',9,'SelectionChangedFcn',@(~,e) on_track_row(e), ...
+    'Tooltip',['✔ kept, ✖ rejected (* = your manual decision). len = localizations. crowd = local ' ...
+    'density (the density filter''s measure). jump = the largest single step, in µm.']);
+S.tblIds = zeros(0,1);   % track id of each row of c.trk_tbl.Data, in Data order
+S.tblClick = false;      % true while a click in the list is selecting its own row (see sync_track_row)
+
+% ============================================================
 % RIGHT PANEL — selected track detail
 % ============================================================
 rp = uipanel(gl,'Title','Selected track');
-rp.Layout.Column = 3;
+rp.Layout.Column = 4;
 rg = uigridlayout(rp,[5 1],...
     'RowHeight',{'2x',28,'0.75x','1x','1x'},...
     'Padding',[4 4 4 4],'RowSpacing',4);
@@ -713,6 +738,34 @@ end
         if isempty(S.file_list), return, end
         S.current_file = max(1, min(numel(S.file_list), S.current_file + delta));
         load_file(S.current_file);
+    end
+
+    function goto_file(idx)
+        % The cell dropdown: straight to cell idx, however far away. Picking the open cell does nothing.
+        if isempty(S.file_list) || isempty(idx) || ~isnumeric(idx) || ~isscalar(idx) || idx < 1, return, end
+        idx = min(numel(S.file_list), round(idx));
+        if idx == S.current_file && S.loaded, return, end
+        S.current_file = idx;
+        load_file(idx);
+    end
+
+    function refresh_cell_list()
+        % The cell dropdown's items, "3/16 ✓ <cell>", with the open cell picked. ✓ = this cell's
+        % curated pair (<cell>_tracks_<suffix>.xml) is already in the Export folder, so the cells still
+        % to do stand out. Called on every load, so Export + Next updates the mark as it goes.
+        if ~isfield(c,'cell_dd') || ~isgraphics(c.cell_dd), return, end
+        n = numel(S.file_list);
+        if n == 0, c.cell_dd.Items = {'—'}; c.cell_dd.ItemsData = {0}; c.cell_dd.Value = 0; return, end
+        outDir = '';
+        try, outDir = strtrim(strjoin(cellstr(c.export_dir.Value),'')); catch, end
+        items = cell(1, n);
+        for k = 1:n
+            b = S.file_list{k}{3};
+            done = ~isempty(outDir) && isfile(fullfile(outDir,[b '_tracks_' S.exportSuffix '.xml']));
+            items{k} = sprintf('%d/%d  %s%s', k, n, tern_(done,'✓ ',''), b);
+        end
+        c.cell_dd.Items = items; c.cell_dd.ItemsData = num2cell(1:n);
+        if S.current_file >= 1 && S.current_file <= n, c.cell_dd.Value = S.current_file; end
     end
 
     % ---- activity log + busy feedback -----------------------
@@ -945,8 +998,7 @@ end
         man_store();                 % keep the outgoing cell's decisions before switching
         info     = S.file_list{idx};
         xml_path = info{1}; csv_path = info{2}; base_name = info{3};
-        n_files  = numel(S.file_list);
-        c.file_lbl.Text = sprintf('[%d/%d]  %s',idx,n_files,base_name);
+        refresh_cell_list();   % the dropdown names this cell (and marks any exported since)
         c.status.Text = 'Loading...'; drawnow;
         auto_load_overlay(base_name);   % this cell's ER/mito overlay (clears the previous cell's)
         apply_tool1_settings(fileparts(xml_path), base_name);   % pull link/gap/frame-gap from Tool 1's _settings.txt
@@ -1498,6 +1550,7 @@ end
             case 'rej',  pool = setdiff(all_ids, S.kept_ids);   % review mode: only what was thrown out
             otherwise,   pool = all_ids;
         end
+        fill_track_list();   % the list holds the whole pool; the Overview draws a sample of it
         if isempty(pool)
             S.shown_ids = zeros(0,1); update_spatial();
             if strcmp(c.show_mode.Value,'rej'), clog('Review: nothing rejected at the current thresholds.'); end
@@ -1511,6 +1564,73 @@ end
         end
         publish_state();
         update_spatial();
+    end
+
+    % ---- Track list (the Tracks panel) -----------------------
+    function fill_track_list()
+        % Every track in the Show pool (All / Kept / Rejected), longest first, as in Tool 1. Called by
+        % do_reshuffle, which every change of the pool or of a verdict already goes through (load,
+        % Apply, a cut, Show), and by do_toggle. A plain Reshuffle changes nothing here, so an
+        % unchanged list is not re-sent and a sort the user clicked survives it.
+        if ~isfield(c,'trk_tbl') || ~isgraphics(c.trk_tbl), return, end
+        if ~S.loaded || isempty(S.track_metrics)
+            S.tblIds = zeros(0,1); c.trk_tbl.Data = cell(0,5); c.trk_lbl.Text = 'no tracks'; return
+        end
+        tm = S.track_metrics;
+        switch c.show_mode.Value
+            case 'kept', tm = tm(ismember(tm.TRACK_ID, S.kept_ids),:);
+            case 'rej',  tm = tm(~ismember(tm.TRACK_ID, S.kept_ids),:);
+        end
+        [~, o] = sortrows([-tm.n_spots, tm.TRACK_ID]); tm = tm(o,:);
+        kept = ismember(tm.TRACK_ID, S.kept_ids);
+        man  = ismember(tm.TRACK_ID, [S.manual_keep(:); S.manual_reject(:)]);
+        mark = repmat("✖", height(tm), 1); mark(kept) = "✔"; mark(man) = mark(man) + "*";
+        jump = nan(height(tm), 1);
+        if ismember('max_step_um', tm.Properties.VariableNames), jump = tm.max_step_um; end
+        D = [num2cell(tm.TRACK_ID), cellstr(mark), num2cell(tm.n_spots), ...
+             num2cell(tm.mean_local_density), num2cell(jump)];
+        S.tblIds = tm.TRACK_ID;
+        if ~isequaln(D, c.trk_tbl.Data)
+            c.trk_tbl.Data = D;
+            removeStyle(c.trk_tbl);
+            if any(~kept)   % rejected rows in the Overview's excluded colour, so the two read alike
+                addStyle(c.trk_tbl, uistyle('FontColor', track_color('col_excl','red')), 'row', find(~kept));
+            end
+        end
+        nT = height(tm);
+        c.trk_lbl.Text = sprintf('%d %s track%s · click to select · ↑↓ walk · header sorts', nT, ...
+            tern_(strcmp(c.show_mode.Value,'kept'),'kept',tern_(strcmp(c.show_mode.Value,'rej'),'rejected','')), ...
+            tern_(nT==1,'','s'));
+        sync_track_row();
+    end
+
+    function on_track_row(e)
+        % A click (or an arrow key) in the list selects that track, through the same select_track as a
+        % click in the Overview, and draws it there if the random sample had left it out.
+        r = []; try, r = e.Selection; catch, end
+        if isempty(r) || isempty(S.tblIds) || ~S.loaded, return, end
+        r = r(1);
+        if r < 1 || r > numel(S.tblIds), return, end
+        tid = S.tblIds(r);
+        if ~ismember(tid, S.shown_ids), S.shown_ids = [S.shown_ids(:); tid]; end
+        S.tblClick = true; guard = onCleanup(@() setfield_tblClick(false)); %#ok<NASGU>
+        select_track(tid);
+    end
+
+    function setfield_tblClick(v), S.tblClick = v; end
+
+    function sync_track_row()
+        % Highlight the selected track's row when something other than the list selected it (the
+        % Overview, Next rejected, a cut, a keep/reject). A click in the list already shows its row,
+        % and scrolling it to the top under the cursor at every arrow press would be disorienting.
+        % Setting Selection from code does not call SelectionChangedFcn, so this cannot loop.
+        if S.tblClick || ~isfield(c,'trk_tbl') || ~isgraphics(c.trk_tbl), return, end
+        r = []; if ~isempty(S.selected_id), r = find(S.tblIds == S.selected_id, 1); end
+        try
+            if isempty(r), c.trk_tbl.Selection = [];
+            else, c.trk_tbl.Selection = r; scroll(c.trk_tbl, 'row', r); end
+        catch
+        end
     end
 
     function update_spatial()
@@ -1913,6 +2033,7 @@ end
             tm_sel.disp_variance, c.max_dv.Value, tm_sel.mean_local_density, c.max_dn.Value);
         refresh_toggle_btn();
         publish_state();
+        sync_track_row();
         update_spatial();
         update_trajectory(S.current_frame);
         update_disp_plot();
@@ -2483,7 +2604,8 @@ end
             numel(S.manual_keep)+numel(S.manual_reject), ...
             tern_(numel(S.manual_keep)+numel(S.manual_reject)==1,'','s'));
         select_track(sid);            % refresh the label, the button colour and the overview
-        if strcmp(c.show_mode.Value,'rej'), do_reshuffle(); end   % it left the review pool
+        if strcmp(c.show_mode.Value,'rej'), do_reshuffle();       % it left the review pool
+        else, fill_track_list(); end                              % its ✔/✖ in the list
     end
 
     function do_play()
@@ -2751,6 +2873,7 @@ end
                   sprintf(' · jump gate > %.3g µm', tool1_gap()), ''));
         clog('   -> %s  [_tracks_%s.xml · _spots_%s.csv · _track_metrics.csv · _filter_log.csv]', ...
             out_dir, S.exportSuffix, S.exportSuffix);
+        refresh_cell_list();   % ✓ this cell in the dropdown
         % No modal box: it blocked the app and told you nothing the log does not. The status line
         % plus the log entry above are the confirmation, the same way Tool 1's Track tab reports.
         c.status.Text = sprintf('✔ Exported %s — kept %d, removed %d  ->  %s', ...
@@ -3064,6 +3187,7 @@ end
         clog('   -> %s  [per cell: _tracks_%s.xml · _spots_%s.csv · _track_metrics.csv · _filter_log.csv]', ...
             out_dir, S.exportSuffix, S.exportSuffix);
         if wroteReport, clog('   -> %s', html_path); end
+        refresh_cell_list();   % ✓ every cell the batch wrote into the Export folder
         c.status.Text = sprintf('✔ Batch done: %d files in %s. Report: %s', n_files, hms_(toc(tBatch)), html_path);
         c.status.FontColor = [0.15 0.50 0.20];
     end
