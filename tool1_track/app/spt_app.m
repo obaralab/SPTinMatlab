@@ -42,7 +42,7 @@ ovUnits='um';                                % kept/removed track-map units ('um
 ddCell=[]; spnDiam=[]; spnPct=[]; sldFrame=[]; eFrameNum=[]; lblDet=[]; axPrev=[]; axHist=[]; axRate=[];
 spnVidA=[]; spnVidB=[]; spnVidEvery=[]; spnVidFps=[]; lblVid=[];   % Detect-tab video export
 spnTvA=[]; spnTvB=[]; spnTvEvery=[]; spnTvFps=[]; chkTvSpots=[]; lblTvid=[];   % Track-tab video export
-spnRidge=[]; spnSize=[]; spnAlign=[]; ddBleed=[]; ddThrFrom=[]; btnAdv=[]; lblAdvWhy=[]; advG=[]; advRow=[]; advOpen=false; detSkelPg=-1; detSkelIm=[]; ddDeint=[]; ddSegEvery=[]; lblSegEvery=[];   % interleaved-acquisition controls (Detect tab)
+spnRidge=[]; spnSize=[]; spnAlign=[]; ddBleed=[]; ddBleedBg=[]; dBleedBG=[]; dBleedKey=''; ddThrFrom=[]; btnAdv=[]; lblAdvWhy=[]; advG=[]; advRow=[]; advOpen=false; detSkelPg=-1; detSkelIm=[]; ddDeint=[]; ddSegEvery=[]; lblSegEvery=[];   % interleaved-acquisition controls (Detect tab)
 ddChan=[]; spnChanDt=[]; trackChans=[];   % the tracked colours of this project, and which one this run is
 inProjDir = '';                           % the dataset folder opened on the Match tab (its channels.json)
 openProjFcn=[];                          % opens a project folder (the Match tab's Pick…, or spt_app(folder))
@@ -472,7 +472,7 @@ end
 
         % Its own sub-grid: the outer columns are sized for the rows above, and these two labels do
         % not fit in them — 'Reject ridges' and 'SPT frames / organelle' both truncated to '...'.
-        r5 = uigridlayout(cp,[1 18],'ColumnWidth',{58,46,50,46,46,46,52,92,64,92,84,70,60,92,58,104,54,'1x'}, ...
+        r5 = uigridlayout(cp,[1 20],'ColumnWidth',{58,46,50,46,46,46,52,92,64,92,52,92,84,70,60,92,58,104,54,'1x'}, ...
             'Padding',[0 0 0 0],'ColumnSpacing',6); p(r5,7,[1 6]);
 
         % ---- VIDEO: the preview, frame by frame, exactly as it is on screen ---------------------
@@ -547,6 +547,18 @@ end
         ddBleed = uidropdown(r5,'Items',{'all frames','odd 1,3,5…','even 2,4,6…'}, ...
             'ItemsData',{'all','odd','even'},'Value','all', ...
             'ValueChangedFcn',@(s,e) onDetParam('ridge'));
+        uilabel(r5,'Text','leak','HorizontalAlignment','right', ...
+            'Tooltip',['REMOVE THE ORGANELLE''S LEAK before finding spots, on the frames picked in ' ...
+            '"on frames". "subtract" takes away the median of the nearby contaminated frames (the ' ...
+            'mitochondria barely move in a second; a molecule passes through) and raises the ' ...
+            'threshold where the leak was bright, by sqrt(leak / cell level), because a bright ' ...
+            'background leaves bright noise behind. This removes the round lobes the shape tests ' ...
+            'cannot see, which the linker otherwise joins to real molecules beside them. On a ' ...
+            'two-colour VAPB cell it cut the spots that sit still on the mitochondria from 22.7 to ' ...
+            '0.24 per frame, and the spots off the mitochondria from 145 to 138. Re-run the cell to ' ...
+            'apply it; "off" (the default) leaves detection exactly as before.']);
+        ddBleedBg = uidropdown(r5,'Items',{'off','subtract'},'ItemsData',{'off','median'},'Value','off', ...
+            'Tag','bleedBg','ValueChangedFcn',@(s,e) onDetParam('ridge'));
         uilabel(r5,'Text','de-interleave','HorizontalAlignment','right', ...
             'Tooltip',['If this stack holds TWO channels alternating page by page, pick the pages ' ...
             'that are the particle channel: "odd" = pages 1,3,5…, "even" = 2,4,6…. Detection, the ' ...
@@ -1252,7 +1264,9 @@ end
         thr = curDetThr(); matched(dCell).thrAbs = thr;
         matched(dCell).thrMode = ddThrMode.Value; matched(dCell).qualThr = spnQual.Value;   % persist the policy with the cell
         oD = detOptsFrame(fr); oD.shape = false;          % spots only: no shape measurement
-        [dLastXY, ~, dLastRej] = spt_detect(dLastIm, spnDiam.Value, dCal.pixUm, thr, oD);
+        [imD, multD] = bleedPrev(fr, dLastIm);              % the leak taken out, when "leak" is on
+        [dLastXY, shpD, dLastRej] = spt_detect(imD, spnDiam.Value, dCal.pixUm, thr, oD);
+        dLastXY = spt_bleed_bg('gate', dLastXY, shpD, [], multD, thr, []);
         dLastOff = detOffEr(dLastXY, fr);   % once per detection; redrawDisplay reuses it
         redrawDisplay();
         if strcmpi(ddThrMode.Value,'qual'), gateStr = sprintf('quality ≥ %.4g', spnQual.Value);
@@ -1799,6 +1813,8 @@ end
         prm.chKey = ch.key; prm.chLabel = ch.label; prm.dtFrame = ch.dt_s;
         prm.bleedFrames = 'all';
         if ~isempty(ddBleed) && isgraphics(ddBleed), prm.bleedFrames = ddBleed.Value; end
+        % the leak subtraction: added only when on, so a default run hands over the struct it always did
+        if ~strcmp(bleedBgValue(), 'off'), prm.bleedBg = bleedBgValue(); end
         prm.thrFrames = 'all';
         if ~isempty(ddThrFrom) && isgraphics(ddThrFrom), prm.thrFrames = ddThrFrom.Value; end
         % linker / detector / frame times: fields are added ONLY when changed from the defaults, so a
@@ -2210,7 +2226,9 @@ end
                 cla(axv); imshow(mat2gray(im), 'Parent', axv); hold(axv,'on');
                 drawOrgOverlay(fr, axv, ci, im);            % the SAME overlay the preview draws
                 if wantSpots
-                    xy = spt_detect(im, spnDiam.Value, cal.pixUm, thr, detOptsFrame(fr));
+                    [imD, multD] = bleedPrev(fr, im);
+                    [xy, shpD] = spt_detect(imD, spnDiam.Value, cal.pixUm, thr, detOptsFrame(fr));
+                    xy = spt_bleed_bg('gate', xy, shpD, [], multD, thr, []);
                     if ~isempty(xy)
                         r = max((spnDiam.Value/cal.pixUm)/2, 0.75);
                         drawRings(xy, r, linspace(0,2*pi,24), [0.15 1 0.3], '-', axv);
@@ -2362,7 +2380,7 @@ end
         % changing their results.
         d = detOpts();
         tf = ~isempty(d.ridgeMax) || ~isempty(d.sizeMax) || ~isempty(d.alignDeg) || ...
-             ~strcmp(bleedValue(),'all') || ...
+             ~strcmp(bleedValue(),'all') || ~strcmp(bleedBgValue(),'off') || ...
              (~isempty(ddThrFrom) && isgraphics(ddThrFrom) && ~strcmp(ddThrFrom.Value,'all')) || ...
              (~isempty(ddDeint)   && isgraphics(ddDeint)   && ~strcmp(ddDeint.Value,'off')) || ...
              (~isempty(ddSegEvery)&& isgraphics(ddSegEvery)&& ~strcmp(ddSegEvery.Value,'auto'));
@@ -2371,6 +2389,34 @@ end
     function v = bleedValue()
         v = 'all';
         if ~isempty(ddBleed) && isgraphics(ddBleed), v = ddBleed.Value; end
+    end
+
+    function v = bleedBgValue()
+        v = 'off';
+        if ~isempty(ddBleedBg) && isgraphics(ddBleedBg), v = ddBleedBg.Value; end
+    end
+
+    function [img, mult] = bleedPrev(fr, im)
+        % The preview's view of the leak subtraction, by the SAME spt_bleed_bg the run uses: the
+        % image to detect on and the threshold multiplier ([] when it is off or fr is a clean frame).
+        img = im; mult = [];
+        if strcmp(bleedBgValue(), 'off') || dCell < 1 || ~gateFrame(fr), return; end
+        sp = matched(dCell).spt; [st, of] = deintValue();
+        key = sprintf('%s|%d|%d|%s|%d', sp, st, of, bleedValue(), dNfr);
+        try
+            if ~strcmp(key, dBleedKey) || isempty(dBleedBG)
+                if ~isempty(dBleedBG) && isfield(dBleedBG, 'closeFile'), try, dBleedBG.closeFile(); catch, end, end
+                dBleedBG = []; dBleedKey = '';
+                n = detFrameCount();
+                [rp, cf] = spt_tiff_pages(sp);                 % one open handle: ~100 pages a median
+                dBleedBG = spt_bleed_bg('init', rp, arrayfun(@detPageOf, 1:n), arrayfun(@gateFrame, 1:n));
+                dBleedBG.closeFile = cf;
+                dBleedKey = key;
+            end
+            [img, mult, dBleedBG] = spt_bleed_bg('frame', dBleedBG, round(fr), im);
+        catch
+            img = im; mult = [];
+        end
     end
 
     function tf = gateFrame(fr)

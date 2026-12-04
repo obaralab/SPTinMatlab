@@ -35,7 +35,7 @@ function R = spt_process_cell(cel, prm)
 %          .maxFrames        process only the first N frames (for quick tests)        [all]
 %          .progressFcn      @(fraction, message) called as the run goes along        [none]
 %        Rarer settings (frameStride / frameOffset for two-colour stacks, segEvery, ridgeMax,
-%        sizeMax, alignDeg, bleedFrames, thrFrames, blankFrames, stLowFrac, stSplit, stRadiusUm,
+%        sizeMax, alignDeg, bleedFrames, bleedBg, thrFrames, blankFrames, stLowFrac, stSplit, stRadiusUm,
 %        gapCost, switchP, D0, sigLocUm, wI, motionModel, chKey, dtFrame) are explained in the step
 %        that uses them below.
 %
@@ -193,6 +193,14 @@ D.dopts.shape = D.shapeOn;
 % two-colour movie the bleedthrough is in every second frame only.
 D.bleedOn = lower(char(getf_(cel,'bleedFrames', getf_(prm,'bleedFrames','all'))));
 if ~any(strcmp(D.bleedOn,{'all','odd','even'})), D.bleedOn = 'all'; end
+% BLEEDTHROUGH BACKGROUND (spt_bleed_bg): 'off' (default) | 'median'. On the frames above (bleedFrames),
+% subtract the leak - the median of the nearby contaminated frames - and raise the threshold where
+% it was bright, BEFORE the spots are found. The shape gates remove leak that is shaped like a
+% filament; this removes the lobes, which are round and which the linker otherwise joins to real
+% molecules beside them. Off unless asked for, so an existing project re-runs exactly as before.
+D.bleedBg = lower(char(getf_(cel,'bleedBg', getf_(prm,'bleedBg','off'))));
+if ~any(strcmp(D.bleedBg,{'off','median'})), D.bleedBg = 'off'; end
+D.bleedBgOpts = struct('halfWin', getf_(prm,'bleedBgHalfWin',50), 'step', getf_(prm,'bleedBgStep',10));
 % Which frames the threshold is computed from (same choices). Separate on purpose: you filter the
 % contaminated frames but want the threshold set by the clean ones.
 D.thrOn = lower(char(getf_(cel,'thrFrames', getf_(prm,'thrFrames','all'))));
@@ -335,9 +343,15 @@ forceSt = cell(1, T.nfr);                           % multi-frame: spots that mu
 lastSkelPg = -1; lastSkel = [];
 lastDistPgM = -1; lastDistM = [];
 lastDistPgE = -1; lastDistE = [];
+BG = [];                                            % the bleedthrough background, when it is asked for
+if strcmp(D.bleedBg, 'median')
+    BG = spt_bleed_bg('init', readPage, T.pages, arrayfun(@(t) gateThisFrame(D.bleedOn, t), 1:T.nfr), D.bleedBgOpts);
+end
 for t = 1:T.nfr
     raw = double(readPage(T.pages(t)));
     pageStd(t) = std(raw(:));
+    img = raw; mult = [];                           % the image the spots are found on
+    if ~isempty(BG), [img, mult, BG] = spt_bleed_bg('frame', BG, t, raw); end
     fopts = D.dopts;
     if ~gateThisFrame(D.bleedOn, t)
         fopts.ridgeMax = []; fopts.sizeMax = []; fopts.alignDeg = [];
@@ -351,9 +365,11 @@ for t = 1:T.nfr
     % find the spots
     if strcmp(D.detMode, 'spacetime')
         so = D.stOpts; so.detOpts = fopts;
-        [xy, shp, forceSt{t}] = spt_detect_mf(raw, D.diamUm, D.px, D.thr, so);
+        [xy, shp, forceSt{t}] = spt_detect_mf(img, D.diamUm, D.px, D.thr, so);
+        [xy, shp, forceSt{t}] = spt_bleed_bg('gate', xy, shp, forceSt{t}, mult, D.thr, so.lowFrac);
     else
-        [xy, shp] = spt_detect(raw, D.diamUm, D.px, D.thr, fopts);  % shp = [sigMaj sigMin elong angle]
+        [xy, shp] = spt_detect(img, D.diamUm, D.px, D.thr, fopts);  % shp = [sigMaj sigMin elong angle]
+        [xy, shp] = spt_bleed_bg('gate', xy, shp, [], mult, D.thr, []);
     end
     S.dets{t} = xy;
     % measure them
@@ -495,6 +511,7 @@ R = struct('key',cel.key,'base',T.base,'sptPath',cel.spt,'erPath',erPath,'mitoPa
     'detMode',D.detMode,'detInfo',S.hInfo);
 % Fields that exist only when the option that makes them ran, so other runs' files stay unchanged
 if strcmp(L.linker, 'motion'), R.linkMargin = L.linkMargin; end
+if ~strcmp(D.bleedBg, 'off'), R.bleedBg = D.bleedBg; R.bleedBgOpts = D.bleedBgOpts; end
 if ~isempty(T.tFrame), R.tFrame_s = T.tFrame(:); R.timesInfo = T.timesInfo; end   % real times: T_s is written from these
 if ~isempty(L.G)
     R.geoStepUm = L.geoStep; R.geoDim = L.geoDim;

@@ -104,6 +104,11 @@ Now the project says N once, and every tool reads the same page:
 **Detection**
 - **Multi-frame detector** (`spt_detect_mf` + `spt_hysteresis`): a weak spot is kept only if a
   neighbouring frame backs it up.
+- **Leak subtraction** (`spt_bleed_bg`, Detect tab › "leak": subtract). On the frames picked in
+  "on frames", the median of the nearby contaminated frames is subtracted before spots are found,
+  and the threshold is raised where that leak was bright. It removes the round mitochondrial lobes
+  the shape gates keep. On 250408_VAPB_FFAT_007, spots sitting still on the mitochondria fell from
+  22.7 to 0.3 per frame; spots off them went from 145 to 138. Off by default; re-run a cell to use it.
 
 **Movies and timing**
 - **Frame times from a file** (`spt_frame_times`), for movies whose pages were not evenly spaced.

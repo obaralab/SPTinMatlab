@@ -48,6 +48,14 @@ al = gf(R,'alignDeg',[]);
 fprintf(fid, 'detection.align_deg     = %s\n', tern_(isempty(al)||al<=0, 'off (no alignment rejection)', ...
     sprintf('%.4g deg of the organelle skeleton', al)));
 fprintf(fid, 'detection.bleed_frames  = %s\n', gs(R,'bleedFrames','all'));
+% The bleedthrough background (spt_bleed_bg) - written only when it ran, so other runs' files stay as
+% they were. It changes which detections exist on the contaminated frames.
+bb = gs(R,'bleedBg','off');
+if ~strcmp(bb, 'off')
+    bo = gf(R,'bleedBgOpts',struct());
+    fprintf(fid, 'detection.bleed_bg      = %s   (leak = median of +-%g contaminated frames, every %g; threshold x sqrt(leak/cell level) where brighter)\n', ...
+        bb, gf(bo,'halfWin',50), gf(bo,'step',10));
+end
 fprintf(fid, 'detection.thr_from_frames= %s   (which frames the Top-%% threshold was pooled from)\n', ...
     gs(R,'thrFrames','all'));
 % Mean IMAGE intensity inside the organelle mask over outside, on the frames actually detected.
