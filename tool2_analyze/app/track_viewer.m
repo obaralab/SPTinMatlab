@@ -1572,7 +1572,12 @@ end
         img = [];
         p=S.([kind '_path']); nfr=S.([kind '_nfr']); fg=S.([kind '_fg']); isMask=S.([kind '_isMask']);
         if ~isempty(frame) && ~isempty(p) && nfr>=1
-            fi = min(max(ceil((round(frame)+1)/S.maskK),1), nfr);   % 0-based frame -> its page (k frames per page)
+            % 0-based frame -> its page. Only the ER/mito MASKS share a page between k frames; the
+            % raw SPT movie is the thing the frames number, so it always reads page frame+1. Reading
+            % it at ceil((frame+1)/k) drew frame 742 of a 2:1 spt12 project from page 372, a moment
+            % 3.7 s earlier, behind a track that was correct (spt_mask_pages_smoke, part E).
+            k = S.maskK; if strcmp(kind,'spt'), k = 1; end
+            fi = min(max(ceil((round(frame)+1)/k),1), nfr);
             try
                 raw = imread(p, fi);
                 if isMask && ~isempty(fg), img=double(raw==fg); else, img=double(raw); end

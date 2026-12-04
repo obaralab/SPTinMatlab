@@ -12,6 +12,9 @@ function spt_mask_pages_smoke()
 %       declared project, page = frame on a project that declares nothing (as before).
 %   (D) TOOL 1: opening the project sets "organelle /" to the declared 2; picking 3 saves 3 in
 %       channels.json; picking auto removes it.
+%   (E) TOOL 2's curate viewer draws the RAW MOVIE a page per frame on a 2:1 project: only the masks
+%       share pages. It used to read the movie at the mask page too, so the frame behind a track
+%       was from a moment half its frame number earlier.
 % Synthetic folders only. About 30 seconds.
 addpath(fileparts(fileparts(fileparts(mfilename('fullpath')))));   % the toolkit's top folder (this test is in <tool>/tests)
 spt_setup();
@@ -89,5 +92,57 @@ assert(isequal(spt_frames_per_mask_page(p), 3), 'picking 3 SPT frames should sav
 dd.Value = 'auto'; dd.ValueChangedFcn(dd, struct()); drawnow;
 assert(isempty(spt_frames_per_mask_page(p)), 'picking auto should remove the declaration');
 fprintf('(D) Tool 1: opened on 2; picking 3 saved 3; auto removed it\n');
+
+%% (E) Tool 2's curate viewer: the RAW MOVIE has a page per frame whatever the masks do
+% The movie's page pg has a bright column at 2*pg, so the column the viewer draws names the page it
+% read. One short track starts on each of 0-based frames 0, 5 and 9; selecting it parks the movie on
+% its first frame, which must be page frame+1. The mask rule, ceil((frame+1)/2), gave 1 3 5.
+e = fullfile(root, 'curate'); mkdir(fullfile(e, 'spt')); mkdir(fullfile(e, 'tracks'));
+spt_frames_per_mask_page(e, 2);
+W = 32; H = 32; nF = 12; px = 0.1;
+mvE = fullfile(e, 'spt', 'cellE.tif');
+for pg = 1:nF
+    a = uint16(100 * ones(H, W)); a(:, 2 * pg) = 4000;
+    if pg == 1, imwrite(a, mvE); else, imwrite(a, mvE, 'WriteMode', 'append'); end
+end
+starts = [0 5 9]; rows = []; sid = 0;
+for t = 1:numel(starts)
+    for f0 = starts(t) + (0:2)
+        sid = sid + 1;
+        rows(end+1, :) = [t, sid, f0, f0 * 0.01, 1.0 + 0.5 * t, 1.5, 600, 300, 600, 3000, 0.1, 0.05]; %#ok<AGROW>
+    end
+end
+xml = fopen(fullfile(e, 'tracks', 'cellE_tracks.xml'), 'w');
+fprintf(xml, '<?xml version="1.0" encoding="UTF-8"?>\n<Tracks nTracks="%d" frameInterval="0.01" spaceUnit="um" timeUnit="s">\n', numel(starts));
+for t = 1:numel(starts)
+    r = rows(rows(:, 1) == t, :);
+    fprintf(xml, '  <Track TRACK_ID="%d" N_SPOTS="%d">\n', t, size(r, 1));
+    for i = 1:size(r, 1)
+        fprintf(xml, '    <Spot SPOT_ID="%d" FRAME="%d" T="%.6f" X="%.6f" Y="%.6f" Z="0.0"/>\n', r(i,2), r(i,3), r(i,4), r(i,5), r(i,6));
+    end
+    fprintf(xml, '  </Track>\n');
+end
+fprintf(xml, '</Tracks>\n'); fclose(xml);
+writetable(array2table(rows, 'VariableNames', {'TRACK_ID','SPOT_ID','FRAME','T_s','X_um','Y_um','QUALITY', ...
+    'MEAN_INTENSITY','MAX_INTENSITY','TOTAL_INTENSITY','MITO_DIST_UM','ER_DIST_UM'}), fullfile(e, 'tracks', 'cellE_spots.csv'));
+fv = uifigure('Visible', 'off', 'Position', [1 1 1500 900]); closeV = onCleanup(@() close(fv));
+track_viewer(uipanel(fv, 'Position', [1 1 1500 900]), fullfile(e, 'tracks'), @(b) struct('spt', mvE), {}, ...
+    struct('readPrefer', 'raw', 'exportSuffix', 'curated', 'preserveCloud', true, 'pixUmFcn', @() px));
+drawnow;
+sel = getappdata(fv, 'tv_select');
+got = nan(1, numel(starts));
+for t = 1:numel(starts)
+    sel(t); drawnow;
+    axs = findobj(fv, 'Type', 'axes');
+    ax = axs(arrayfun(@(h) startsWith(strtrim(char(strjoin(string(h.Title.String), ' '))), sprintf('Track %d ', t)), axs));
+    assert(~isempty(ax), 'the selected-track panel did not show track %d', t);
+    im = findobj(ax(1), 'Type', 'image');
+    assert(~isempty(im), 'no raw movie frame behind track %d', t);
+    [~, col] = max(mean(double(im(1).CData(:, :, 1)), 1));
+    got(t) = col / 2;
+end
+assert(isequal(got, starts + 1), ['on a 2:1 project the raw movie behind frames %s should be pages %s, ' ...
+    'got %s: the mask rule was applied to the movie'], mat2str(starts), mat2str(starts + 1), mat2str(got));
+fprintf('(E) Tool 2 curate: frames %s drew movie pages %s on a 2:1 project\n', mat2str(starts), mat2str(got));
 fprintf('\nSPT-MASK-PAGES SMOKE PASSED.\n');
 end
