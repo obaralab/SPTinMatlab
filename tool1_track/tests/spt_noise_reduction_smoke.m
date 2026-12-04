@@ -10,6 +10,9 @@ function spt_noise_reduction_smoke()
 %      settings file and a playable preview, from a detections struct or from a spots table alike.
 %   3. THE PLAYER: Auto gives a usable range, typed levels are kept, the spots-only view shows zero
 %      away from the spots, and Save noise-reduced writes the files.
+%   4. THE PLAYER GIVEN ONLY THE PLAYED TRACK (as Tools 3 and 4 give it): with R.detFcn the
+%      spots-only view and the saved stack keep the cell's OTHER detected molecules, which used to go
+%      black; detFcn is called once, and one that fails leaves the played track's own spots.
 addpath(fileparts(fileparts(fileparts(mfilename('fullpath')))));   % the toolkit's top folder (this test is in <tool>/tests)
 spt_setup();                                                        % every tool, with its subfolders, on the MATLAB path
 
@@ -76,5 +79,42 @@ ok = ctl.saveNR(fullfile(d, 'c'));
 assert(ok && isfile(fullfile(d, 'c', 'cell_spt_nr.tif')), 'Save noise-reduced should write the stack');
 ctl.stop();
 fprintf('(3) player: Auto [%.0f %.0f], typed levels kept, spots-only view black off the spots, save works\n', L(1), L(2));
+
+%% (4) the player given only the played track, plus every detection through R.detFcn ----------------
+one_ = sp.x == det(1,1);                                                  % R holds spot 1 only
+R1 = struct('sptPath', mov, 'base', 'cell_spt', 'pxUm', px, 'outDir', d, ...
+            'x', sp.x(one_), 'y', sp.y(one_), 'frame', sp.frame(one_), 'trackId', ones(nnz(one_), 1));
+ctl.setView('raw'); ctl.load(R1, 1); ctl.setView('nr'); ctl.stop();
+im = findobj(ctl.axes, 'Type', 'image'); nr1 = double(im.CData(:,:,1));
+assert(nr1(det(1,2), det(1,1)) > 0.5 && nr1(det(2,2), det(2,1)) == 0, ...
+    'without detFcn only the played track''s spot shows: the reason Tools 3 and 4 needed it');
+calls = 0;
+R2 = R1; R2.detFcn = @() countedDets();
+ctl.setView('raw'); ctl.load(R2, 1);
+assert(calls == 0, 'detFcn should wait until the noise-reduced view needs it');
+ctl.setView('nr'); ctl.stop();
+im = findobj(ctl.axes, 'Type', 'image'); nr2 = double(im.CData(:,:,1));
+for k = 1:3
+    assert(nr2(det(k,2), det(k,1)) > 0.3, 'with detFcn detected spot %d should show (%.2f)', k, nr2(det(k,2), det(k,1)));
+end
+assert(nr2(hidden(2), hidden(1)) == 0 && all(nr2(far) == 0), 'and still nothing that was not detected');
+for fr = [3 9], ctl.load(R2, 1); end, ctl.stop();       % a reload makes it ask again; the app caches
+assert(calls >= 1 && calls <= 3, 'detFcn should be called once per load, got %d', calls);
+ok = ctl.saveNR(fullfile(d, 'e'));
+s5 = imread(fullfile(d, 'e', 'cell_spt_nr.tif'), 5);
+assert(ok && s5(det(2,2), det(2,1)) > 0.6 * amp && s5(det(3,2), det(3,1)) > 0.6 * amp, ...
+    'Save noise-reduced should use every detection too');
+R3 = R1; R3.detFcn = @() error('no spots file');
+ctl.setView('raw'); ctl.load(R3, 1); ctl.setView('nr'); ctl.stop();
+im = findobj(ctl.axes, 'Type', 'image'); nr3 = double(im.CData(:,:,1));
+assert(nr3(det(1,2), det(1,1)) > 0.5, 'a detFcn that fails should leave the played track''s own spots');
+ctl.stop();
+fprintf('(4) detFcn: other molecules %.2f/%.2f (were 0), called %d time(s), save uses them, a failure falls back\n', ...
+    nr2(det(2,2), det(2,1)), nr2(det(3,2), det(3,1)), calls);
 fprintf('\nNOISE-REDUCTION SMOKE PASSED.\n');
+
+    function D = countedDets()
+        calls = calls + 1;
+        D = [sp.frame, sp.x, sp.y];
+    end
 end

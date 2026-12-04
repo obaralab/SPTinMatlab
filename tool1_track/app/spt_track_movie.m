@@ -17,7 +17,10 @@ function ctl = spt_track_movie(parent)
 % Optional segEvery: how many SPT frames share one ER/mito page (spt_frames_per_mask_page); frame t
 % then shows mask page ceil(t/segEvery). Absent = 1, one page per frame, as before.
 % x/y/frame should hold EVERY detection of the cell, not only the played tracks: the noise-reduced
-% view keeps each frame only round that frame's detections.
+% view keeps each frame only round that frame's detections. A caller whose R holds only the played
+% tracks (Tools 3 and 4 do: they work from a build) can add R.detFcn, a function returning every
+% detection as an n-by-3 [frame(0-based) x(1-based px) y(1-based px)]. It is called once, the first
+% time the noise-reduced view or Save noise-reduced needs it; if it fails, R's own spots are used.
 %
 % CONTRAST. Auto sets black and white from the pixels you are looking at (the zoomed region when
 % zoom is on) over a few frames of the played tracks: black at the median (the typical background,
@@ -39,6 +42,7 @@ hImg = []; hTrail = gobjects(0); hHead = gobjects(0); hCS = gobjects(0);
 zoomBox = []; imgH = 1; imgW = 1;   % zoomBox = [xlo xhi ylo yhi] px framing the CS + played tracks
 viewNR = false; levelsAuto = true; offs = 0; nrWhite = 1; pxUmP = 0.1;   % view + contrast state
 detPg = zeros(0,1); detX = zeros(0,1); detY = zeros(0,1);                % every detection, sorted by page
+detsPending = false;                                                     % R.detFcn not called yet (see ensureDets)
 infoP = [];                                                              % the movie's page index (fast page reads)
 
 % ---- UI ----
@@ -313,8 +317,8 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         % Every detection of the cell, sorted by page, for the noise-reduced view; the pixel size it
         % works in; and the camera offset it subtracts first (0.5th percentile of the first pages).
         infoP = info;
-        pg = R.frame(:) + 1; ok = isfinite(pg) & isfinite(R.x(:)) & isfinite(R.y(:));
-        [detPg, o] = sort(pg(ok)); xs = R.x(ok); ys = R.y(ok); detX = xs(o); detY = ys(o);
+        setDets(R.frame(:), R.x(:), R.y(:));          % the played tracks: what R itself holds
+        detsPending = isfield(R,'detFcn') && isa(R.detFcn, 'function_handle');   % every detection, on first need
         pxUmP = NaN;
         if isfield(R,'pxUm') && ~isempty(R.pxUm), pxUmP = R.pxUm; end
         if ~(isfinite(pxUmP) && pxUmP > 0)
@@ -327,7 +331,28 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         nrWhite = [];                       % measured the first time the view is shown
     end
 
+    function setDets(fr0, x, y)
+        % The detection lists the noise-reduced view keeps, sorted by 1-based page.
+        pg = fr0(:) + 1; ok = isfinite(pg) & isfinite(x(:)) & isfinite(y(:));
+        xs = x(:); ys = y(:);
+        [detPg, o] = sort(pg(ok)); xs = xs(ok); ys = ys(ok); detX = xs(o); detY = ys(o);
+    end
+
+    function ensureDets()
+        % Swap the played tracks' spots for EVERY detection of the cell, once, the first time the
+        % noise-reduced view needs them (R.detFcn). A failure keeps the played tracks: a dimmer view
+        % beats an error in the middle of playback.
+        if ~detsPending, return; end
+        detsPending = false;
+        try
+            D = R.detFcn();
+            if isnumeric(D) && size(D, 2) >= 3 && ~isempty(D), setDets(D(:,1), D(:,2), D(:,3)); end
+        catch
+        end
+    end
+
     function xy = detsAt(fr)
+        ensureDets();
         a = find(detPg >= fr, 1, 'first'); b = find(detPg <= fr, 1, 'last');
         if isempty(a) || isempty(b) || b < a, xy = zeros(0, 2); else, xy = [detX(a:b) detY(a:b)]; end
     end
@@ -408,7 +433,8 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         o = struct('pxUm', pxUmP, 'outDir', outDir, 'preview', true, ...
                    'progressFcn', @(i, n) setBtn(sprintf('Saving %d/%d…', i, n)));
         try
-            res = spt_noise_reduction(R.sptPath, struct('frame', R.frame, 'x', R.x, 'y', R.y), o);
+            ensureDets();                    % every detection of the cell, not only the played tracks
+            res = spt_noise_reduction(R.sptPath, struct('frame', detPg - 1, 'x', detX, 'y', detY), o);
             msg = sprintf('Saved %s\nand %s\n(white level %.4g; settings in %s)', res.outTif, res.previewFile, ...
                           res.white, res.settingsFile);
             okS = true;

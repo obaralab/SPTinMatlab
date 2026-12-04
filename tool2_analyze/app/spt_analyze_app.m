@@ -100,6 +100,7 @@ lstVecTracks=[]; axVec=[]; ddVecColor=[]; eVecScale=[]; chkVecLines=[]; lblVec=[
 axTrkInt=[]; chkVecOrg=[]; orgCacheQC=[]; qcHiVec=[]; vecOrgM=[];   % per-track intensity, the organelle overlay and its cache
 spnSpotR=[]; spnRingIn=[]; spnRingOut=[]; chkMaskOth=[];  % the integrated intensity's disk and background ring
 intRd=[]; intCache=[];   % held movie readers (path -> spt_tiff_pages) and measured traces, for that plot
+detCache = struct('path',{},'stamp',{},'M',{});   % every detection of the last few cells, for the players' noise-reduced view (cellDets)
 vecSyncing=false;   % true while the LIST is driving the QC selection, so the sync does not come back
 vecCellIdx=[];      % which cell the lower half is showing — the dropdown it replaced was a second
                     % selector for what the QC cell already says
@@ -2858,8 +2859,10 @@ try, spt_ui_white(fig); catch, end
         if isfield(e,'refboundary') && size(e.refboundary,1)>=3
             csPx = [(e.refboundary(:,1)+cx)/pxc + 1, (e.refboundary(:,2)+cy)/pxc + 1];
         end
-        R = struct('base',e.file,'sptPath',sp,'erPath',er,'mitoPath',mi,'segEvery',maskK(), ...
-                   'x',xAll,'y',yAll,'frame',fAll,'trackId',idAll,'csPolyPx',csPx);
+        base = e.file;
+        R = struct('base',base,'sptPath',sp,'erPath',er,'mitoPath',mi,'segEvery',maskK(), ...
+                   'x',xAll,'y',yAll,'frame',fAll,'trackId',idAll,'csPolyPx',csPx, ...
+                   'detFcn',@() cellDets(base, pxc));
     end
 
     function Dens = siteDensity(e)
@@ -3359,8 +3362,10 @@ try, spt_ui_white(fig); catch, end
             'Tooltip','Animate the selected track over the chosen backdrop (with the ER/mito overlay).');
         sldDwFrame = uislider(ac,'Limits',[0 1],'Value',0,'Tag','dwFrame','MajorTicks',[],'MinorTicks',[], ...
             'ValueChangedFcn',@(s,e) onDwellScrub(), 'Tooltip','Scrub through the track''s frames.');
-        ddDwBg = uidropdown(ac,'Items',{'density (accumulated)','raw movie'},'Value','density (accumulated)','Tag','dwBg', ...
-            'Tooltip','Backdrop: the accumulated localization density (shows the site + dwell context) or the raw SPT movie frame-by-frame (the actual data). The contact-site outline + dwell colouring + ER/mito overlay draw on either.', ...
+        ddDwBg = uidropdown(ac,'Items',{'density (accumulated)','raw movie','noise-reduced movie'},'Value','density (accumulated)','Tag','dwBg', ...
+            'Tooltip',['Backdrop: the accumulated localization density (shows the site + dwell context), the raw SPT movie frame-by-frame (the actual data), ' ...
+                       'or the noise-reduced movie (Tool 1''s view: each frame kept only round the spots detected in it, every molecule of the cell, not only this track; for display, never measure on it). ' ...
+                       'The contact-site outline + dwell colouring + ER/mito overlay draw on each.'], ...
             'ValueChangedFcn',@(s,e) onDwellBg());
         % One overlay checkbox per declared channel, generated. mito stays ticked by default and ER
         % unticked, as they always were; a newly declared channel starts unticked.
@@ -3717,6 +3722,7 @@ try, spt_ui_white(fig); catch, end
             'xlim',[min(bx)-pad max(bx)+pad],'ylim',[min(by)-pad max(by)+pad], ...
             'erPath',ov.er,'mitoPath',ov.mito,'seg',segAll,'sptPath',ov.spt,'cellIndex',ee.cellIndex, ...
             'backdrop',bg,'rawH',[],'rawW',[],'rawN',0,'rawLo',[],'rawHi',[], ...
+            'file',ee.file,'nrOff',[],'nrWhite',[],'nrPg',[],'nrXY',[], ...   % the noise-reduced backdrop, measured on first use
             'orgCache',containers.Map('KeyType','char','ValueType','any'), ...
             'name',sprintf('cell%d_track%d_site%d_win%d', ee.cellIndex, pt.trackCol, ee.csID, pt.window), ...
             'title',sprintf('track %d on site %d', pt.trackCol, ee.csID), ...
@@ -3747,9 +3753,9 @@ try, spt_ui_white(fig); catch, end
     function dwellDrawStatic()
         da = dwellAnim; if isempty(da) || ~isgraphics(axDwDens), return; end
         ax = axDwDens; cla(ax); da.h.bg = gobjects(0);
-        rawOn = strcmp(da.backdrop,'raw movie') && ~isempty(da.sptPath) && isfile(da.sptPath);
+        rawOn = dwellOnMovie(da) && ~isempty(da.sptPath) && isfile(da.sptPath);
         if rawOn
-            % per-frame raw SPT backdrop (image filled in dwellRedraw); µm extent so track/outline register
+            % per-frame SPT backdrop, raw or noise-reduced (image filled in dwellRedraw); µm extent so track/outline register
             try, info = imfinfo(da.sptPath); da.rawH = info(1).Height; da.rawW = info(1).Width; da.rawN = numel(info); catch, da.rawH = []; end
             if ~isempty(da.rawH)
                 pxc = trackPx(da.cellIndex);
@@ -3780,6 +3786,49 @@ try, spt_ui_white(fig); catch, end
         dwellDrawStatic(); dwellRedraw(dwellAnim.i);
     end
 
+    function tf = dwellOnMovie(da)
+        % The backdrop is a movie frame, raw or noise-reduced, rather than the density.
+        tf = any(strcmp(da.backdrop, {'raw movie','noise-reduced movie'}));
+    end
+
+    function out = dwellNRFrame(im, pg)
+        % Movie page pg as Tool 1's noise-reduced view shows it (spt_nr_frame): the frame kept only
+        % round the spots detected in it, every detection of the cell (cellDets), so the molecules
+        % around this track show too. The camera offset (0.5th percentile of the first pages) and the
+        % white level (99.9th percentile of the spot pixels over 20 frames of the movie, one scale for
+        % every frame, as the player uses) are measured once and kept in dwellAnim.
+        pxc = trackPx(dwellAnim.cellIndex);
+        if isempty(dwellAnim.nrOff)
+            da = dwellAnim; v = [];
+            for p = 1:4:min(40, max(da.rawN, 1)), v = [v; reshape(dwellGray(imread(da.sptPath, p)), [], 1)]; end %#ok<AGROW>
+            off = prctile(v, 0.5);
+            D = cellDets(da.file, pxc);
+            if isempty(D)                    % no spots file: this track's own points, so it at least shows
+                if secsMode(), f0 = round(da.fr/max(trackDt(da.cellIndex),eps)); else, f0 = round(da.fr); end
+                D = [f0(:), da.xa(:)/pxc + 1, da.ya(:)/pxc + 1];
+            end
+            [pgs, o] = sort(D(:,1) + 1);
+            dwellAnim.nrOff = off; dwellAnim.nrPg = pgs; dwellAnim.nrXY = D(o, 2:3);
+            w = [];
+            for p = unique(round(linspace(1, max(da.rawN, 1), min(20, max(da.rawN, 1)))))
+                o2 = spt_nr_frame(dwellGray(imread(da.sptPath, p)) - off, dwellNRdets(p), pxc);
+                w = [w; o2(o2 > 0)]; %#ok<AGROW>
+            end
+            dwellAnim.nrWhite = 1; if ~isempty(w), dwellAnim.nrWhite = prctile(w, 99.9); end
+        end
+        out = spt_nr_frame(im - dwellAnim.nrOff, dwellNRdets(pg), pxc);
+    end
+
+    function xy = dwellNRdets(pg)
+        a = find(dwellAnim.nrPg >= pg, 1, 'first'); b = find(dwellAnim.nrPg <= pg, 1, 'last');
+        if isempty(a) || isempty(b) || b < a, xy = zeros(0, 2); else, xy = dwellAnim.nrXY(a:b, :); end
+    end
+
+    function im = dwellGray(im)
+        if size(im,3) == 3, im = rgb2gray(im); end
+        im = double(im);
+    end
+
     function c = dwContrastVal()
         c = 0.7; if ~isempty(eDwContrast) && isgraphics(eDwContrast), c = eDwContrast.Value; end
     end
@@ -3789,7 +3838,7 @@ try, spt_ui_white(fig); catch, end
         % density: clip at contrast·peak). Lower contrast = brighter.
         if isempty(dwellAnim) || ~isgraphics(axDwDens), return; end
         da = dwellAnim; c = dwContrastVal();
-        if strcmp(da.backdrop,'raw movie')
+        if dwellOnMovie(da)                  % noise-reduced: rawLo 0, rawHi its white level
             if ~isempty(da.rawLo) && ~isempty(da.rawHi) && da.rawHi>da.rawLo
                 clim(axDwDens, [da.rawLo, da.rawLo + c*(da.rawHi-da.rawLo)]);
             end
@@ -4156,15 +4205,21 @@ try, spt_ui_white(fig); catch, end
         da = dwellAnim; n = da.n; if n<1, return; end
         if nargin<1 || isempty(i), i = da.i; end                 % no-arg (checkbox toggle) -> redraw current frame
         i = max(1,min(round(i),n)); dwellAnim.i = i;
-        % raw-movie backdrop: swap in the actual SPT frame at this track point
-        if strcmp(da.backdrop,'raw movie') && ~isempty(da.h.bg) && isgraphics(da.h.bg) && ~isempty(da.sptPath)
+        % movie backdrop: swap in the actual SPT frame at this track point, raw or noise-reduced
+        if dwellOnMovie(da) && ~isempty(da.h.bg) && isgraphics(da.h.bg) && ~isempty(da.sptPath)
             if secsMode(), pg = round(da.fr(i)/max(trackDt(da.cellIndex),eps)); else, pg = round(da.fr(i)); end
             pg = min(max(pg+1,1), max(da.rawN,1));
             try
-                im = imread(da.sptPath, pg); if size(im,3)==3, im = rgb2gray(im); end
-                set(da.h.bg, 'CData', double(im));
+                im = dwellGray(imread(da.sptPath, pg));
+                nr = strcmp(da.backdrop, 'noise-reduced movie');
+                if nr, im = dwellNRFrame(im, pg); end
+                set(da.h.bg, 'CData', im);
                 if isempty(da.rawLo)
-                    s = sort(double(im(:))); lo = s(1); hi = s(max(1,round(0.999*numel(s))));   % robust hi (99.9%) so hot pixels don't darken it
+                    if nr
+                        lo = 0; hi = dwellAnim.nrWhite;   % one scale for the whole movie: a dim molecule looks dim
+                    else
+                        s = sort(im(:)); lo = s(1); hi = s(max(1,round(0.999*numel(s))));   % robust hi (99.9%) so hot pixels don't darken it
+                    end
                     if hi<=lo, hi = lo+1; end
                     da.rawLo = lo; da.rawHi = hi; dwellAnim.rawLo = lo; dwellAnim.rawHi = hi;
                     dwellApplyContrast();
@@ -5696,7 +5751,46 @@ try, spt_ui_white(fig); catch, end
         end
         R = struct('base',s.base,'sptPath',sp,'erPath',er,'mitoPath',mi,'segEvery',maskK(), ...
             'x', s.X/pxc + 1, 'y', s.Y/pxc + 1, 'frame', fr(:), 'trackId', zeros(numel(s.X),1), ...
-            'trackLabel', sprintf('track %d', tid));
+            'trackLabel', sprintf('track %d', tid), 'detFcn', @() cellDets(s.base, pxc));
+    end
+
+    function D = cellDets(base, pxc)
+        % EVERY detection of a cell as [frame(0-based) x y], x/y in 1-based raw-movie pixels, for the
+        % noise-reduced view of the players and the Dwell backdrop. That view keeps each frame only
+        % round the spots detected in it, and a build holds only the tracks, so without this every
+        % molecule outside the played track went black. Tool 1's spots CSV holds every detection
+        % (TRACK_ID is blank for the untracked ones): curated, else filtered, else the raw one; they
+        % list the same detections. About 2 s for a cell of a million, so the last few cells are
+        % kept, each until its file changes. No file: empty, and the player keeps its own spots.
+        D = zeros(0, 3);
+        if isempty(tracksDir) || ~isfolder(tracksDir), return; end
+        p = '';
+        for suf = {'_spots_curated.csv', '_spots_filtered.csv', '_spots.csv'}
+            q = fullfile(tracksDir, [char(base) suf{1}]);
+            if isfile(q), p = q; break; end
+        end
+        if isempty(p), return; end
+        dd = dir(p); stamp = [dd.datenum dd.bytes];
+        k = find(strcmp({detCache.path}, p) & arrayfun(@(c) isequal(c.stamp, stamp), detCache), 1);
+        if isempty(k)
+            try
+                o = detectImportOptions(p);
+                if ~all(ismember({'FRAME','X_um','Y_um'}, o.VariableNames)), return; end
+                o.SelectedVariableNames = {'FRAME','X_um','Y_um'};
+                o = setvartype(o, o.SelectedVariableNames, 'double');
+                T = readtable(p, o);
+                M = single([T.FRAME T.X_um T.Y_um]);          % single: a million rows in 12 MB
+                M = M(all(isfinite(M), 2), :);
+            catch
+                return;
+            end
+            detCache = [struct('path', p, 'stamp', stamp, 'M', M), ...
+                        detCache(~strcmp({detCache.path}, p))];
+            detCache = detCache(1:min(end, 3));
+            k = 1;
+        end
+        M = double(detCache(k).M);
+        D = [M(:,1), M(:,2)/pxc + 1, M(:,3)/pxc + 1];
     end
 
     function dt = trackDt(cellIdx)
