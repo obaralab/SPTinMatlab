@@ -12,7 +12,10 @@ c = onCleanup(@() fclose(fid)); %#ok<NASGU>
 diamUm  = gf(cel,'diamUm',0.5);
 keepPct = gf(cel,'keepPct',6);
 isQual  = isfield(cel,'thrMode') && strcmpi(cel.thrMode,'qual');
-if isQual, modeTxt = 'quality-abs'; else, modeTxt = 'top-percentile'; end
+isAuto  = isfield(cel,'thrMode') && strcmpi(cel.thrMode,'auto');
+if isQual, modeTxt = 'quality-abs';
+elseif isAuto, modeTxt = sprintf('auto (%.3g%% of spots noise)', gf(cel,'autoFalsePct',1));
+else, modeTxt = 'top-percentile'; end
 qMin = gf(cel,'qualThr',[]); if isempty(qMin) || ~(qMin>0), qMinTxt = '(n/a)'; else, qMinTxt = sprintf('%.6g', qMin); end
 % The cut this cell ACTUALLY detected with, and where it came from. This used to read the literal
 % '(pooled top-percentile)' for any cell that was not previewed, because the resolved number never
@@ -20,7 +23,14 @@ qMin = gf(cel,'qualThr',[]); if isempty(qMin) || ~(qMin>0), qMinTxt = '(n/a)'; e
 % own threshold or one value had been applied to all of them.
 tu = gf(R,'thrUsed',[]); tsrc = gs(R,'thrSrc','');
 if ~isempty(tu) && isscalar(tu) && isfinite(tu)
-    if strcmp(tsrc,'pooled')
+    if strcmp(tsrc,'auto')
+        ta = gf(R,'thrAuto',struct());
+        thrTxt = sprintf(['%.6g   (auto from THIS cell: %.1f spots a frame, %.2f of them noise; ' ...
+            'a neighbour within 3 px in the next frame for %.0f%% of spots, %.0f%% of noise spots, ' ...
+            '%.0f%% by chance)%s'], tu, gf(ta,'spotsPerFrame',NaN), gf(ta,'noisePerFrame',NaN), ...
+            100*gf(ta,'partnerReal',NaN), 100*gf(ta,'partnerNoise',NaN), 100*gf(ta,'partnerChance',NaN), ...
+            tern_(gf(ta,'atFloor',false), ' - at the detection floor', ''));
+    elseif strcmp(tsrc,'pooled')
         thrTxt = sprintf('%.6g   (pooled from THIS cell, top %.4g%%)', tu, keepPct);
     else
         thrTxt = sprintf('%.6g   (fixed on the cell, not pooled)', tu);

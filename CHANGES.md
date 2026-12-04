@@ -109,6 +109,29 @@ Now the project says N once, and every tool reads the same page:
   and the threshold is raised where that leak was bright. It removes the round mitochondrial lobes
   the shape gates keep. On 250408_VAPB_FFAT_007, spots sitting still on the mitochondria fell from
   22.7 to 0.3 per frame; spots off them went from 145 to 138. Off by default; re-run a cell to use it.
+  With it on, the preview draws the frame with the leak taken out, as the detector sees it.
+- **The spots / frame trace counts as the run detects.** It applies the leak subtraction and the
+  ridge, width tests on the frames picked in "on frames", and samples pairs of neighbouring frames,
+  one line per parity when the tests act on one. It used to take every 66th frame of a 7860-frame
+  movie with neither: an even step, so it stayed on one parity for ~1600 frames at a time and drew
+  steps that were only the parity changing. On FFAT_006 it now reads 159 (odd) and 144 (even).
+- **Auto threshold** (`spt_auto_threshold`, Detect tab › Threshold › "Auto (% noise)"). The lowest
+  threshold at which no more than a chosen share of the spots (1% by default) are noise. The noise
+  is measured in each cell's own frames: the background kept, the rest replaced by random noise of
+  the spread measured in each 16 × 16 block, then detected exactly as the run detects (leak
+  subtraction, ridge and width tests, raised bar). Every cell then has the same share of false
+  spots, whatever its density or brightness. With it come the spots per frame, the noise per frame,
+  and how often a spot is found again within 3 px in the next frame, against noise and chance.
+  On simulated movies at 1%, F1 was within 0.003 of the best threshold's on ordinary, sparse,
+  dense and leak movies; Top 40% on the same movies ranged 0.49–0.90. It needs about 4 s per cell;
+  a new target is read off the same measurement at once. The run measures it for cells that were
+  not previewed, and the settings file and `detection_summary.csv` record it. On FFAT_006 with the
+  leak subtracted and ridge 2 it shows the even frames' spots at threshold 15.1 as ~21% noise
+  (odd: 1.9%), which the spots-per-frame balance between the parities had hidden.
+- **"thr from" odd or even pools those frames as the run detects them** (`spt_pool_quality`
+  `parity`). It used to renumber them 1, 2, 3…, so with the tests "on frames" even and the
+  threshold from odd, every other odd frame was ridge-tested: on FFAT_006 the threshold at top 40%
+  came out 11.25 instead of 10.8. "All frames" was not affected.
 
 **Movies and timing**
 - **Frame times from a file** (`spt_frame_times`), for movies whose pages were not evenly spaced.

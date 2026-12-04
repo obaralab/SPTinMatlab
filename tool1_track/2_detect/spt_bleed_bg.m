@@ -23,6 +23,12 @@ function varargout = spt_bleed_bg(op, varargin)
 %   [img, mult, BG] = spt_bleed_bg('frame', BG, t, raw)          % frame t: the image to detect on
 %   [xy, shp, force] = spt_bleed_bg('gate', xy, shp, force, mult, thr, lowFrac)
 %
+%   FOR TOOLS THAT SAMPLE A FEW FRAMES (the spots / frame trace, the automatic threshold): the leak
+%   of each sampled frame costs a ~100-page median, so it is kept between calls.
+%   C = spt_bleed_bg('cacheopen', C, readPage, pages, isBleed, opts, key)   % C = [] the first time
+%   [img, mult, C] = spt_bleed_bg('cacheframe', C, t, raw)
+%   C = spt_bleed_bg('cacheclose', C)                             % drops the open file; keep C
+%
 % EXAMPLE (single-frame detector)
 %   [readPage, closeMovie] = spt_tiff_pages(moviePath);
 %   isBleed = mod(1:nFrames, 2) == 0;                            % the leak is on the even frames
@@ -58,6 +64,9 @@ switch lower(op)
     case 'init',  varargout{1} = init(varargin{:});
     case 'frame', [varargout{1}, varargout{2}, varargout{3}] = frame(varargin{:});
     case 'gate',  [varargout{1}, varargout{2}, varargout{3}] = gate(varargin{:});
+    case 'cacheopen',  varargout{1} = cacheOpen(varargin{:});
+    case 'cacheframe', [varargout{1}, varargout{2}, varargout{3}] = cacheFrame(varargin{:});
+    case 'cacheclose', C = varargin{1}; if isstruct(C), C.BG = []; C.init = []; end, varargout{1} = C;
     otherwise, error('spt_bleed_bg:op', 'Unknown op "%s"', op);
 end
 end
@@ -123,6 +132,34 @@ end
 xy = xy(keep, :);
 if ~isempty(shp), shp = shp(keep, :); end
 if ~isempty(force), force = force(keep); end
+end
+
+% -------------------------------------------------------------------------------------------------
+function C = cacheOpen(C, readPage, pages, isBleed, opts, key)
+% A cache is valid for one movie, frame map, parity and window (key); any other key starts afresh.
+% Frames are looked up one by one, so callers sampling different frames share it.
+if nargin < 5 || ~isstruct(opts), opts = struct(); end
+key = sprintf('%s|%d|%g|%g', key, numel(pages), getf(opts, 'halfWin', 50), getf(opts, 'step', 10));
+if ~(isstruct(C) && isfield(C, 'key') && strcmp(C.key, key))
+    C = struct('key', key, 'frames', zeros(1, 0), 'shift', {{}}, 'mult', {{}}, 'BG', [], 'init', []);
+end
+C.BG = [];
+C.init = @() init(readPage, pages, isBleed, opts);
+end
+
+function [img, mult, C] = cacheFrame(C, t, raw)
+j = find(C.frames == t, 1);
+if isempty(j)
+    if isempty(C.BG), C.BG = C.init(); end
+    [img, m, C.BG] = frame(C.BG, t, raw);
+    if isempty(m), mult = []; return; end                % not a contaminated frame: nothing to keep
+    C.frames(end+1) = t;
+    C.shift{end+1} = single(raw - img);                  % exact: uint16 medians and their halves
+    C.mult{end+1} = single(m);
+    j = numel(C.frames);
+end
+img = raw - double(C.shift{j});
+mult = double(C.mult{j});
 end
 
 function v = getf(s, f, d)

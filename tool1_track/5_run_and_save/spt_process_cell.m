@@ -19,6 +19,8 @@ function R = spt_process_cell(cel, prm)
 %          .diamUm    spot diameter in um                                           [0.5]
 %          .thrAbs    detection threshold (spot quality); if missing, it is set so that the
 %                     top .keepPct percent of candidate spots are kept               [keepPct 10]
+%          .thrMode   'auto': if .thrAbs is missing, set it so that .autoFalsePct percent of the
+%                     spots are noise (spt_auto_threshold)                         [autoFalsePct 1]
 %          .timesFile file with the time of every page (see spt_frame_times)        [none]
 %   prm  struct of settings. Fields:
 %          .pxUm .dtS        pixel size (um) and time between pages (s)              (required)
@@ -211,15 +213,22 @@ if ~any(strcmp(D.thrOn,{'all','odd','even'})), D.thrOn = 'all'; end
 % so that the top keepPct percent of candidates from 40 sample frames are kept. Pooling from
 % contaminated frames lets the contamination set the threshold for the clean ones too (measured on
 % three cells: a 2.8x spread in detections per frame, against 1.3x when pooled from clean frames).
-D.thr = [];
+D.thr = []; D.thrAuto = [];
 if isfield(cel,'thrAbs') && ~isempty(cel.thrAbs), D.thr = cel.thrAbs; end
-if isempty(D.thr)
+if isempty(D.thr) && strcmpi(getf_(cel,'thrMode','pct'), 'auto')
+    % AUTO: the lowest threshold at which no more than autoFalsePct % of the spots are noise, the
+    % noise measured in this cell's own frames and detected exactly as below (spt_auto_threshold).
+    aopts = struct('stride', T.frameStride, 'offset', T.frameOffset, 'detOpts', D.dopts, ...
+        'bleedFrames', D.bleedOn, 'bleedBg', D.bleedBg, 'bleedBgOpts', D.bleedBgOpts, 'parity', D.thrOn);
+    [D.thr, A] = spt_auto_threshold(cel.spt, D.diamUm, D.px, getf_(cel,'autoFalsePct',1) / 100, aopts);
+    D.thrAuto = struct('falsePct', getf_(cel,'autoFalsePct',1), 'realFrac', A.realFrac, ...
+        'spotsPerFrame', A.realPerFrame, 'noisePerFrame', A.fpPerFrame, 'atFloor', A.atFloor, ...
+        'partnerReal', A.partnerReal, 'partnerNoise', A.partnerNoise, 'partnerChance', A.partnerChance);
+    D.thrSrc = 'auto';
+elseif isempty(D.thr)
     qopts = D.dopts; qopts.stride = T.frameStride; qopts.offset = T.frameOffset;
     qopts.bleedFrames = D.bleedOn;
-    switch D.thrOn
-        case 'odd',  qopts.stride = 2*T.frameStride; qopts.offset = T.frameOffset;
-        case 'even', qopts.stride = 2*T.frameStride; qopts.offset = T.frameOffset + T.frameStride;
-    end
+    qopts.parity = D.thrOn;                 % frames of one parity, numbered as the run numbers them
     q = spt_pool_quality(cel.spt, D.diamUm, D.px, 40, qopts);
     if ~isempty(q), D.thr = prctile(q, 100 - getf_(cel,'keepPct',10)); end
     D.thrSrc = 'pooled';                    % resolved from THIS cell's own frames
@@ -512,6 +521,7 @@ R = struct('key',cel.key,'base',T.base,'sptPath',cel.spt,'erPath',erPath,'mitoPa
 % Fields that exist only when the option that makes them ran, so other runs' files stay unchanged
 if strcmp(L.linker, 'motion'), R.linkMargin = L.linkMargin; end
 if ~strcmp(D.bleedBg, 'off'), R.bleedBg = D.bleedBg; R.bleedBgOpts = D.bleedBgOpts; end
+if ~isempty(D.thrAuto), R.thrAuto = D.thrAuto; end
 if ~isempty(T.tFrame), R.tFrame_s = T.tFrame(:); R.timesInfo = T.timesInfo; end   % real times: T_s is written from these
 if ~isempty(L.G)
     R.geoStepUm = L.geoStep; R.geoDim = L.geoDim;

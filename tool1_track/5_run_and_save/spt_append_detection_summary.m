@@ -16,7 +16,9 @@ nWant = numel(strfind(hdr,',')) + 1;
 diamUm  = gf(cel,'diamUm',0.5);
 keepPct = gf(cel,'keepPct',6);
 isQual  = isfield(cel,'thrMode') && strcmpi(cel.thrMode,'qual');
-if isQual, modeTxt = 'quality-abs'; else, modeTxt = 'top-percentile'; end
+if isQual, modeTxt = 'quality-abs';
+elseif isfield(cel,'thrMode') && strcmpi(cel.thrMode,'auto'), modeTxt = sprintf('auto-%gpct-noise', gf(cel,'autoFalsePct',1));
+else, modeTxt = 'top-percentile'; end
 qMin = gf(cel,'qualThr',[]); if isempty(qMin) || ~(qMin>0), qMinTxt = 'NA'; else, qMinTxt = sprintf('%.6g', qMin); end
 % Prefer the threshold the engine actually used: 'NA' for every un-previewed cell made a batch
 % impossible to check for per-cell thresholds, which is the whole point of this table.

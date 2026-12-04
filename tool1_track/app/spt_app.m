@@ -48,10 +48,10 @@ inProjDir = '';                           % the dataset folder opened on the Mat
 openProjFcn=[];                          % opens a project folder (the Match tab's Pick…, or spt_app(folder))
 colKey=''; colUi=struct(); rescanFcn=[];   % the colour whose Detect settings are on the cells now; the others' Detect-tab policy
 ddChanTrk=[]; cbAllCol=[]; btTwoCol=[]; lblCol=[];   % the Track tab's colour row
-ddThrMode=[]; spnQual=[]; lblQual=[];   % threshold mode: Top % (percentile) vs Quality ≥ (absolute DoG-quality gate)
-dCell=0; dInfo=[]; dNfr=0; dTrunc=false; dTruncN=NaN; dPool=zeros(0,1); hRateMk=[]; dRateF=[]; dRateC=[]; imW=0; imH=0;
+ddThrMode=[]; spnQual=[]; lblQual=[]; spnAuto=[]; dAuto=[];   % threshold mode: Top % (percentile) vs Quality ≥ (absolute DoG-quality gate)
+dCell=0; dInfo=[]; dNfr=0; dTrunc=false; dTruncN=NaN; dPool=zeros(0,1); hRateMk=[]; dRateF=[]; dRateC=[]; dRateCache=[]; imW=0; imH=0;
 sldCMin=[]; sldCMax=[]; btnPlay=[]; playTimer=[];               % contrast sliders + play button/timer
-dispLo=0; dispHi=1; gMin=0; gMax=1; dLastIm=[]; dLastXY=zeros(0,3); dLastRej=zeros(0,3);   % display range + cached frame/detections
+dispLo=0; dispHi=1; gMin=0; gMax=1; dLastIm=[]; dLastShow=[]; dLastLeak=false; dLastXY=zeros(0,3); dLastRej=zeros(0,3);   % display range + cached frame/detections
 autoThr=[];   % ImageJ B&C auto-threshold; halves on repeated Auto, resets on frame/cell change
 dLastOff=false(0,1);   % per-detection off-ER flag for the cached frame
 erNfr=[];              % ER stack page count, cached per cell (imfinfo is O(pages))
@@ -452,12 +452,21 @@ end
         spnPct = uispinner(cp,'Limits',[0.1 100],'Value',DEF.topPct,'Step',1,'ValueChangedFcn',@(s,e) onDetParam('pct')); p(spnPct,1,6);
         % row 2: threshold mode = percentile vs absolute DoG-quality gate (quality = the red line on the histogram)
         p(uilabel(cp,'Text','Threshold','HorizontalAlignment','right', ...
-            'Tooltip','Top %: keep the top X% per cell (adapts to each cell). Quality ≥: a FIXED DoG-quality cut applied to every cell (directly comparable across cells).'),2,1);
-        ddThrMode = uidropdown(cp,'Items',{'Top %','Quality ≥'},'ItemsData',{'pct','qual'},'Value','pct', ...
+            'Tooltip',['Top %: keep the top X% of candidates per cell. Quality ≥: a FIXED DoG-quality ' ...
+            'cut applied to every cell. Auto: the lowest threshold at which no more than the chosen ' ...
+            '% of the spots are noise, the noise measured in each cell''s own frames ' ...
+            '(spt_auto_threshold) - so every cell has the same share of false spots, whatever its ' ...
+            'density or brightness. On simulated movies its F1 was within 0.003 of the best ' ...
+            'possible in 4 of 6, where Top 40% ranged 0.49-0.90.']),2,1);
+        ddThrMode = uidropdown(cp,'Items',{'Top %','Quality ≥','Auto (% noise)'},'ItemsData',{'pct','qual','auto'},'Value','pct', ...
             'ValueChangedFcn',@(s,e) onDetParam('mode')); p(ddThrMode,2,2);
         lblQual = uilabel(cp,'Text','Quality ≥','HorizontalAlignment','right','Enable','off', ...
             'Tooltip','Absolute DoG-quality threshold (same units as the histogram x-axis). Keeps spots with quality ≥ this value.'); p(lblQual,2,[3 5]);
         spnQual = uispinner(cp,'Limits',[0 1e6],'Value',0,'Step',1,'Enable','off','ValueChangedFcn',@(s,e) onDetParam('qual')); p(spnQual,2,6);
+        spnAuto = uispinner(cp,'Limits',[0.1 20],'Value',1,'Step',0.5,'Visible','off','Tag','autoFalsePct', ...
+            'Tooltip',['Auto threshold: the share of spots allowed to be noise, in %. 1% sat at the ' ...
+            'best F1 on simulated movies of ordinary brightness; raise it for dim molecules.'], ...
+            'ValueChangedFcn',@(s,e) onDetParam('auto')); p(spnAuto,2,6);
         % row 5 (built before the slider rows so the tab order reads left-to-right): the two
         % interleaved-acquisition controls. Both default to the shipped behaviour.
         % row 5: the disclosure itself, always visible and one line tall
@@ -507,7 +516,7 @@ end
         % Lower limit 1, not 0.5: a curvature RATIO below 1 is not a stricter setting, it is the
         % same cut as its reciprocal — 0.1 behaves like 10. 0 (off) is reached with the down arrow
         % from 1, and onDetParam snaps anything typed into (0,1) up to 1.
-        spnRidge = uispinner(r5,'Limits',[0 20],'Value',0,'Step',0.5, ...
+        spnRidge = uispinner(r5,'Limits',[0 20],'Value',0,'Step',0.5,'Tag','ridgeMax', ...
             'ValueChangedFcn',@(s,e) onDetParam('ridge'));
         uilabel(r5,'Text','width ≤','HorizontalAlignment','right', ...
             'Tooltip',['Reject candidates WIDER than this multiple of the peak a real spot of the ' ...
@@ -536,7 +545,7 @@ end
             'from 16.8/35.4/47.6 detections per frame (a 2.8x spread between cells) to ' ...
             '82.7/63.7/65.1 (1.3x) — most of that apparent variation was the threshold moving.']);
         ddThrFrom = uidropdown(r5,'Items',{'all frames','odd 1,3,5…','even 2,4,6…'}, ...
-            'ItemsData',{'all','odd','even'},'Value','all', ...
+            'ItemsData',{'all','odd','even'},'Value','all','Tag','thrFrom', ...
             'ValueChangedFcn',@(s,e) onDetParam('diam'));
         uilabel(r5,'Text','on frames','HorizontalAlignment','right', ...
             'Tooltip',['WHICH FRAMES the two rejection tests above apply to. When only one of two ' ...
@@ -545,7 +554,7 @@ end
             'it does not need. Step the Frame arrows by one to see which parity is contaminated. ' ...
             'Numbering is 1-based, matching the Frame box (the spots CSV counts from 0).']);
         ddBleed = uidropdown(r5,'Items',{'all frames','odd 1,3,5…','even 2,4,6…'}, ...
-            'ItemsData',{'all','odd','even'},'Value','all', ...
+            'ItemsData',{'all','odd','even'},'Value','all','Tag','bleedFrames', ...
             'ValueChangedFcn',@(s,e) onDetParam('ridge'));
         uilabel(r5,'Text','leak','HorizontalAlignment','right', ...
             'Tooltip',['REMOVE THE ORGANELLE''S LEAK before finding spots, on the frames picked in ' ...
@@ -555,7 +564,8 @@ end
             'background leaves bright noise behind. This removes the round lobes the shape tests ' ...
             'cannot see, which the linker otherwise joins to real molecules beside them. On a ' ...
             'two-colour VAPB cell it cut the spots that sit still on the mitochondria from 22.7 to ' ...
-            '0.24 per frame, and the spots off the mitochondria from 145 to 138. Re-run the cell to ' ...
+            '0.3 per frame, and the spots off the mitochondria from 145 to 138. The preview then ' ...
+            'shows the frame with the leak taken out, as the detector sees it. Re-run the cell to ' ...
             'apply it; "off" (the default) leaves detection exactly as before.']);
         ddBleedBg = uidropdown(r5,'Items',{'off','subtract'},'ItemsData',{'off','median'},'Value','off', ...
             'Tag','bleedBg','ValueChangedFcn',@(s,e) onDetParam('ridge'));
@@ -725,6 +735,7 @@ end
         spnPct.Value  = getf(c,'keepPct',DEF.topPct);
         ddThrMode.Value = getf(c,'thrMode','pct');
         spnQual.Value   = getf(c,'qualThr',0);
+        spnAuto.Value   = min(max(getf(c,'autoFalsePct',spnAuto.Value), 0.1), 20);
         syncThrModeUI(); syncPctButton();   % the button says the Top % this cell runs at
         sldFrame.Limits = [1 max(detFrameCount(),1)]; syncVidRange();
         sldFrame.Value  = min(max(round(sldFrame.Value),1), dNfr);
@@ -765,13 +776,31 @@ end
         lblDet.Text = 'Pooling spot quality…'; lblDet.FontColor = [0.45 0.45 0.45]; drawnow;
         po = detOpts(); [po.stride, po.offset] = deintValue(); po.bleedFrames = bleedValue();
         if ~isempty(ddThrFrom) && isgraphics(ddThrFrom)
-            switch ddThrFrom.Value      % pool the threshold from one parity only
-                case 'odd',  po.stride = 2*po.stride;
-                case 'even', po.offset = po.offset + po.stride; po.stride = 2*po.stride;
-            end
+            po.parity = ddThrFrom.Value;      % pool the threshold from one parity only
         end
         dPool = spt_pool_quality(matched(dCell).spt, spnDiam.Value, dCal.pixUm, 40, po);
+        measureAuto();
         drawDetHist(); drawDetRate(); drawDetPreview();
+    end
+
+    function measureAuto()
+        % AUTO threshold: measure this cell's noise once per setting (spt_auto_threshold); a new
+        % target % is then read off the same measurement. It shares the trace's leak cache.
+        dAuto = [];
+        if isempty(ddThrMode) || ~isgraphics(ddThrMode) || ~strcmp(ddThrMode.Value, 'auto') || dCell < 1, return; end
+        lblDet.Text = 'Measuring the noise in this cell''s frames (Auto threshold)…'; lblDet.FontColor = [0.45 0.45 0.45]; drawnow;
+        ao = struct(); [ao.stride, ao.offset] = deintValue();
+        ao.detOpts = detOpts(); ao.bleedFrames = bleedValue(); ao.bleedBg = bleedBgValue();
+        if ~isempty(ddThrFrom) && isgraphics(ddThrFrom), ao.parity = ddThrFrom.Value; end
+        ao.cache = dRateCache;
+        try
+            [~, dAuto] = spt_auto_threshold(matched(dCell).spt, spnDiam.Value, dCal.pixUm, spnAuto.Value/100, ao);
+            if strcmp(bleedBgValue(), 'median'), dRateCache = dAuto.cache; end
+            dAuto.cache = [];
+        catch ME
+            dAuto = [];
+            lblDet.Text = sprintf('Auto threshold failed: %s', ME.message); lblDet.FontColor = [0.75 0.1 0.1];
+        end
     end
 
     function onDetParam(which)
@@ -785,6 +814,11 @@ end
         end
         syncPctButton();
         if strcmp(which,'segevery'), saveSegEvery(); showSegEvery(); return; end   % run setting, saved for every tool
+        if dCell >= 1, matched(dCell).autoFalsePct = spnAuto.Value; end
+        if strcmp(which,'mode') && dCell >= 1 && strcmp(ddThrMode.Value,'auto') && isempty(dAuto)
+            matched(dCell).thrMode = 'auto';
+            measureAuto(); drawDetHist(); drawDetRate(); drawDetPreview(); return
+        end
         if strcmp(which,'deint') && dCell >= 1
             % The selected PAGES changed, so the frame slider's range, the pooled quality
             % distribution and the preview are all describing a different movie now.
@@ -922,9 +956,11 @@ end
 
     function syncThrModeUI()   % enable the control that matches the active threshold mode
         if isempty(ddThrMode) || ~isgraphics(ddThrMode), return; end
-        isQual = strcmpi(ddThrMode.Value,'qual');
-        spnQual.Enable = tern(isQual,'on','off');  lblQual.Enable = tern(isQual,'on','off');
-        spnPct.Enable  = tern(~isQual,'on','off');
+        isQual = strcmpi(ddThrMode.Value,'qual'); isAuto = strcmp(ddThrMode.Value,'auto');
+        spnQual.Enable = tern(isQual,'on','off');  lblQual.Enable = tern(isQual || isAuto,'on','off');
+        spnQual.Visible = tern(isAuto,'off','on'); spnAuto.Visible = tern(isAuto,'on','off');
+        lblQual.Text = tern(isAuto, 'noise ≤ % of spots', 'Quality ≥');
+        spnPct.Enable  = tern(~isQual && ~isAuto,'on','off');
     end
 
     function onDetFrame()
@@ -1238,6 +1274,13 @@ end
             if ~(thr > 0), thr = []; end                         % 0 -> unset -> MAD fallback in spt_detect
             return;
         end
+        if ~isempty(ddThrMode) && isgraphics(ddThrMode) && strcmp(ddThrMode.Value,'auto')
+            thr = [];
+            if isempty(dAuto), return; end
+            if abs(dAuto.target - spnAuto.Value/100) > 1e-12, [~, dAuto] = spt_auto_threshold(dAuto, spnAuto.Value/100); end
+            thr = dAuto.thr;
+            return
+        end
         if isempty(dPool), thr = []; return; end                 % [] -> MAD fallback in spt_detect
         thr = prctile(dPool, 100 - min(max(spnPct.Value,0.1),100));
     end
@@ -1263,13 +1306,25 @@ end
         end
         thr = curDetThr(); matched(dCell).thrAbs = thr;
         matched(dCell).thrMode = ddThrMode.Value; matched(dCell).qualThr = spnQual.Value;   % persist the policy with the cell
+        matched(dCell).autoFalsePct = spnAuto.Value;
         oD = detOptsFrame(fr); oD.shape = false;          % spots only: no shape measurement
         [imD, multD] = bleedPrev(fr, dLastIm);              % the leak taken out, when "leak" is on
+        % Show what detection sees. Drawn raw, a bright leak saturates and the rings in it sit on
+        % plain white, though the spots were found in the subtracted image under a raised bar.
+        dLastShow = imD; dLastLeak = ~isempty(multD);
         [dLastXY, shpD, dLastRej] = spt_detect(imD, spnDiam.Value, dCal.pixUm, thr, oD);
         dLastXY = spt_bleed_bg('gate', dLastXY, shpD, [], multD, thr, []);
         dLastOff = detOffEr(dLastXY, fr);   % once per detection; redrawDisplay reuses it
         redrawDisplay();
         if strcmpi(ddThrMode.Value,'qual'), gateStr = sprintf('quality ≥ %.4g', spnQual.Value);
+        elseif strcmp(ddThrMode.Value,'auto')
+            gateStr = sprintf('auto ≤ %.3g%% noise', spnAuto.Value);
+            if ~isempty(dAuto)
+                gateStr = sprintf(['%s (%.0f spots/frame, %.2f of them noise; a spot within 3 px in the ' ...
+                    'next frame: %.0f%% of spots, %.0f%% of noise, %.0f%% by chance%s)'], gateStr, ...
+                    dAuto.realPerFrame, dAuto.fpPerFrame, 100*dAuto.partnerReal, 100*dAuto.partnerNoise, ...
+                    100*dAuto.partnerChance, tern(dAuto.atFloor, '; at the detection floor', ''));
+            end
         else,                               gateStr = sprintf('top %.3g%%', spnPct.Value); end
         % Off-ER matters when the target is an ER protein — under ER-geodesic
         % linking these detections are DISCARDED, so seeing how many there are is how you tell a
@@ -1311,7 +1366,9 @@ end
         if isempty(dLastIm) || isempty(axPrev) || ~isgraphics(axPrev), return; end
         lo = dispLo; hi = dispHi; if ~(hi>lo), hi = lo + max(1,abs(lo)*0.01); end
         cla(axPrev);
-        imshow(mat2gray(dLastIm,[lo hi]), 'Parent', axPrev); hold(axPrev,'on');
+        showIm = dLastIm;
+        if dLastLeak && isequal(size(dLastShow), size(dLastIm)), showIm = dLastShow; end
+        imshow(mat2gray(showIm,[lo hi]), 'Parent', axPrev); hold(axPrev,'on');
         orgTxt = drawOrgOverlay(round(sldFrame.Value));   % under the rings, so the rings stay readable
         if ~isempty(dLastXY)
             r = max((spnDiam.Value/dCal.pixUm)/2, 0.75);    % spot RADIUS in image pixels (true diameter)
@@ -1340,6 +1397,9 @@ end
             if ~gateFrame(round(sldFrame.Value))
                 rejTxt = sprintf(', gate OFF on this frame (on frames = %s)', bleedValue());
             end
+        end
+        if dLastLeak && isequal(size(dLastShow), size(dLastIm))
+            rejTxt = [rejTxt ', leak subtracted'];
         end
         ex = [offTxt rejTxt]; if ~isempty(ex), ex = [' (' ex(3:end) ')']; end   % both start with ', '
         title(axPrev, sprintf('frame %d/%d — %d spots%s%s', round(sldFrame.Value), dNfr, size(dLastXY,1), ex, orgTxt));
@@ -1463,6 +1523,23 @@ end
     function drawDetHist()
         if isempty(axHist) || ~isgraphics(axHist), return; end
         cla(axHist);
+        if ~isempty(dAuto) && ~isempty(ddThrMode) && isgraphics(ddThrMode) && strcmp(ddThrMode.Value,'auto')
+            % Auto: the spots of this cell and of noise alone, per frame, by quality. The threshold
+            % is where the grey (noise) is the chosen share of the blue (spots).
+            c = find(dAuto.counted); qr = vertcat(dAuto.realQ{c});
+            qn = []; for i = c, qn = [qn; vertcat(dAuto.nullQ{i}{:})]; end %#ok<AGROW>
+            hiQ = max([qr; qn; 1]); ed = linspace(min([qr; qn; 0]), hiQ, 61);
+            histogram(axHist, 'BinEdges', ed, 'BinCounts', histcounts(qr, ed) / numel(c), ...
+                'FaceColor',[0.5 0.6 0.8], 'EdgeColor','none'); hold(axHist,'on');
+            histogram(axHist, 'BinEdges', ed, 'BinCounts', histcounts(qn, ed) / (numel(c)*dAuto.nNull), ...
+                'FaceColor',[0.3 0.3 0.3], 'FaceAlpha',0.5, 'EdgeColor','none'); hold(axHist,'off');
+            try, set(axHist,'YScale','log'); catch, end
+            thr = curDetThr();
+            if ~isempty(thr), xline(axHist, thr, 'r-', 'LineWidth',1.5, 'Label','thr'); end
+            xlabel(axHist,'DoG quality'); ylabel(axHist,'spots / frame');
+            title(axHist, sprintf('spots (blue) and noise alone (grey) · %d frames', numel(c)));
+            return
+        end
         if isempty(dPool), title(axHist,'(no candidates)'); return; end
         histogram(axHist, dPool, 60, 'FaceColor',[0.5 0.6 0.8], 'EdgeColor','none');
         try, set(axHist,'YScale','log'); catch, end
@@ -1474,15 +1551,40 @@ end
 
     function drawDetRate()
         if isempty(axRate) || ~isgraphics(axRate), return; end
-        cla(axRate); hRateMk = [];
+        cla(axRate); legend(axRate, 'off'); hRateMk = [];
         if dCell < 1 || dNfr < 1, return; end
-        [dRateF, dRateC] = spt_count_per_frame(matched(dCell).spt, spnDiam.Value, dCal.pixUm, curDetThr(), 120);
-        plot(axRate, dRateF, dRateC, '-', 'Color',[0.2 0.5 0.7], 'LineWidth',1, 'HitTest','off');
-        hold(axRate,'on');
+        % Counted as the run detects: the gates and the leak subtraction on the frames they apply
+        % to, the de-interleaved numbering, and neighbouring PAIRS of frames, so both parities are
+        % counted throughout (see spt_count_per_frame). The leak of each sampled frame is kept in
+        % dRateCache, so a threshold or gate change does not redo ~100-page medians.
+        ro = struct(); [ro.stride, ro.offset] = deintValue();
+        ro.detOpts = detOpts(); ro.bleedFrames = bleedValue(); ro.bleedBg = bleedBgValue();
+        ro.cache = dRateCache;
+        if strcmp(ro.bleedBg, 'median') && isempty(dRateCache)
+            lblDet.Text = 'Taking the leak out of the sampled frames (once per cell)…'; drawnow;
+        end
+        [dRateF, dRateC, dRateCache] = spt_count_per_frame(matched(dCell).spt, spnDiam.Value, dCal.pixUm, curDetThr(), 120, ro);
+        bv = bleedValue();
+        if any(strcmp(bv, {'odd','even'}))
+            % The gates act on one parity, so the two parities are different detections: one line
+            % each, or the trace zigzags between them.
+            isO = mod(dRateF, 2) == 1;
+            plot(axRate, dRateF(isO), dRateC(isO), '-', 'Color',[0.2 0.5 0.7], 'LineWidth',1, 'HitTest','off');
+            hold(axRate,'on');
+            plot(axRate, dRateF(~isO), dRateC(~isO), '-', 'Color',[0.85 0.4 0.1], 'LineWidth',1, 'HitTest','off');
+            lg = {'odd', 'even'}; lg{1 + strcmp(bv,'even')} = [lg{1 + strcmp(bv,'even')} ' (gated)'];
+            legend(axRate, lg, 'Location','best', 'AutoUpdate','off', 'HitTest','off');
+            ttl = sprintf('spots / frame · median odd %.0f, even %.0f  (click to jump)', ...
+                median(dRateC(isO)), median(dRateC(~isO)));
+        else
+            plot(axRate, dRateF, dRateC, '-', 'Color',[0.2 0.5 0.7], 'LineWidth',1, 'HitTest','off');
+            hold(axRate,'on');
+            ttl = sprintf('spots / frame · median %.0f  (click to jump)', median(dRateC));
+        end
         hRateMk = xline(axRate, round(sldFrame.Value), 'r-', 'HitTest','off');
         hold(axRate,'off');
-        xlim(axRate,[1 max(dNfr,2)]); xlabel(axRate,'frame'); ylabel(axRate,'#spots');
-        title(axRate, sprintf('spots / frame · median %.0f  (click to jump)', median(dRateC)));
+        xlim(axRate,[1 max(detFrameCount(),2)]); xlabel(axRate,'frame'); ylabel(axRate,'#spots');
+        title(axRate, ttl);
         spt_axes_policy(axRate);   % click-to-seek coexists with zoom/pan — see spt_axes_policy
         axRate.ButtonDownFcn = @(s,e) onRateClick();   % click the trace -> go to that frame
     end
@@ -1494,7 +1596,7 @@ end
     function onRateClick()
         if isempty(axRate) || ~isgraphics(axRate) || dNfr < 1, return; end
         cp = axRate.CurrentPoint; fr = round(cp(1,1));
-        fr = min(max(fr,1), dNfr);
+        fr = min(max(fr,1), max(detFrameCount(),1));   % frames, as the slider counts them
         sldFrame.Value = fr; syncFrameNum();
         drawDetPreview(); updateRateMarker();
     end
@@ -1713,6 +1815,7 @@ end
         if dCell < 1 || dCell > numel(matched), lblTrkDet.Text = 'det: —'; return; end
         c = matched(dCell);
         if isfield(c,'thrAbs') && ~isempty(c.thrAbs), ds = sprintf('thr %s', thrStr(c.thrAbs));
+        elseif strcmpi(getf(c,'thrMode','pct'),'auto'), ds = sprintf('auto ≤ %.3g%% noise', getf(c,'autoFalsePct',1));
         else, ds = sprintf('Top %.3g%%', getf(c,'keepPct',DEF.topPct)); end
         lblTrkDet.Text = sprintf('det: %s · %.2g µm', ds, getf(c,'diamUm',DEF.diamUm));
     end
@@ -1976,12 +2079,13 @@ end
     end
 
     function f = detColFields()
-        f = {'diamUm','keepPct','thrMode','qualThr','thrAbs','ridgeMax','sizeMax','alignDeg','frameStride','frameOffset'};
+        f = {'diamUm','keepPct','thrMode','qualThr','autoFalsePct','thrAbs','ridgeMax','sizeMax','alignDeg','frameStride','frameOffset'};
     end
 
     function u = uiPolicy()
-        u = struct('mode','pct','qual',0,'pct',6,'diam',0.5);
+        u = struct('mode','pct','qual',0,'pct',6,'diam',0.5,'auto',1);
         if ~isempty(ddThrMode) && isgraphics(ddThrMode), u.mode = ddThrMode.Value; end
+        if ~isempty(spnAuto)   && isgraphics(spnAuto),   u.auto = spnAuto.Value;   end
         if ~isempty(spnQual)   && isgraphics(spnQual),   u.qual = spnQual.Value;   end
         if ~isempty(spnPct)    && isgraphics(spnPct),    u.pct  = spnPct.Value;    end
         if ~isempty(spnDiam)   && isgraphics(spnDiam),   u.diam = spnDiam.Value;   end
@@ -1990,6 +2094,7 @@ end
     function setUiPolicy(u)
         if ~isempty(ddThrMode) && isgraphics(ddThrMode), ddThrMode.Value = u.mode; end
         if ~isempty(spnQual)   && isgraphics(spnQual),   spnQual.Value = u.qual;   end
+        if ~isempty(spnAuto)   && isgraphics(spnAuto),   spnAuto.Value = getf(u,'auto',1); end
         if ~isempty(spnPct)    && isgraphics(spnPct),    spnPct.Value  = u.pct;    end
         if ~isempty(spnDiam)   && isgraphics(spnDiam),   spnDiam.Value = u.diam;   end
         syncThrModeUI(); syncPctButton();
@@ -2773,7 +2878,8 @@ end
         tracksDir = fullfile(pdir,'tracks'); prm = gatherPrm(); tAll = tic;
         logLine(sprintf('▶ RUN %d cell(s) · %s -> %s', numel(idxs), runDesc(prm), tracksDir));
         % the CURRENT Detect-tab threshold policy — inherited by any ticked cell that wasn't previewed
-        uiMode = 'pct'; uiQual = 0; uiPct = DEF.topPct; nFb = 0;
+        uiMode = 'pct'; uiQual = 0; uiPct = DEF.topPct; uiAuto = 1; nFb = 0;
+        if ~isempty(spnAuto)   && isgraphics(spnAuto),   uiAuto = spnAuto.Value; end
         if ~isempty(ddThrMode) && isgraphics(ddThrMode), uiMode = ddThrMode.Value; end
         if ~isempty(spnQual)   && isgraphics(spnQual),   uiQual = spnQual.Value; end
         if ~isempty(spnPct)    && isgraphics(spnPct),    uiPct  = spnPct.Value;  end
@@ -2792,10 +2898,10 @@ end
         for ci = cols
             for kk = 1:numel(idxs)
                 if ci == 0
-                    cel = resolveDetThr(matched(idxs(kk)), uiMode, uiQual, uiPct); prm_k = prm;
+                    cel = resolveDetThr(matched(idxs(kk)), uiMode, uiQual, uiPct, uiAuto); prm_k = prm;
                 else
                     [cel0, u] = cellForColour(idxs(kk), ci);
-                    cel = resolveDetThr(cel0, u.mode, u.qual, u.pct); prm_k = prmForColour(prm, ci);
+                    cel = resolveDetThr(cel0, u.mode, u.qual, u.pct, getf(u,'auto',1)); prm_k = prmForColour(prm, ci);
                 end
                 [~, kBase] = fileparts(cel.spt);
                 cal = cellCalib(kBase, cel.spt, pdir);
@@ -2909,6 +3015,8 @@ end
         stampCalib(J.kBase, pdir, cal.pixUm, NaN, cal.srcPx, false);
         stampCalib(J.kBase, pdir, NaN, cal.dt_s, cal.srcDt, false);
         if strcmpi(getf(cel,'thrMode','pct'),'qual'), ds = sprintf('quality ≥ %.4g', getf(cel,'qualThr',getf(cel,'thrAbs',0)));
+        elseif strcmpi(getf(cel,'thrMode','pct'),'auto')
+            ds = sprintf('auto ≤ %.3g%% noise (thr %s)', getf(cel,'autoFalsePct',1), thrStr(getf(R,'thrUsed',NaN)));
         elseif isfield(cel,'thrAbs') && ~isempty(cel.thrAbs), ds = sprintf('top %.3g%% (thr %s)', getf(cel,'keepPct',DEF.topPct), thrStr(cel.thrAbs));
         else, ds = sprintf('top %.3g%%', getf(cel,'keepPct',DEF.topPct)); end
         nSp  = numel(R.spotId);
@@ -3047,7 +3155,7 @@ end
         end
     end
 
-    function cel = resolveDetThr(cel, uiMode, uiQual, uiPct)
+    function cel = resolveDetThr(cel, uiMode, uiQual, uiPct, uiAuto)
         % Bake the detection-threshold policy for this run. A cell that was PREVIEWED carries its own
         % thrMode/thrAbs; one that wasn't inherits the current Detect-tab policy — so a threshold set
         % in the tab applies to every ticked cell, not only the one on screen.
@@ -3057,6 +3165,14 @@ end
             qv = getf(cel,'qualThr', uiQual); if ~(qv > 0), qv = uiQual; end
             cel.qualThr = qv;
             if qv > 0, cel.thrAbs = qv; else, cel.thrAbs = []; end   % 0 -> unset -> engine MAD fallback
+            return;
+        end
+        % AUTO. A previewed cell carries the threshold the preview measured; any other is measured
+        % by the run itself (spt_process_cell -> spt_auto_threshold) at the tab's target.
+        if strcmpi(mode,'auto')
+            if ~isfield(cel,'thrAbs') || isempty(cel.thrAbs)
+                if nargin >= 5 && ~isempty(uiAuto) && uiAuto > 0, cel.autoFalsePct = uiAuto; end
+            end
             return;
         end
         % TOP-% MODE. Scan seeds keepPct = 6 on every cell, and only PREVIEWING a cell writes the

@@ -13,6 +13,11 @@ function q = spt_pool_quality(sptPath, diamUm, pxUm, nSample, opts)
 %   diamUm  : spot diameter in µm (default 0.5)
 %   pxUm    : µm per pixel (default: config/cs_calib.mat, via spt_default_calib)
 %   nSample : number of frames to pool (default 40)
+%   opts    : .ridgeMax .sizeMax (the gates), .bleedFrames ('all'|'odd'|'even', the frames they
+%             apply to), .stride .offset (de-interleave: frame t is page offset+1+(t-1)*stride),
+%             .parity ('all'|'odd'|'even': pool from these frames only - the Detect tab's
+%             "thr from"). Parities count frames, so "thr from odd" with the gates "on frames
+%             even" pools odd frames with no gate, as the run detects them.
 % OUTPUT q : pooled candidate DoG qualities (column vector)
 if nargin<2 || isempty(diamUm),  diamUm  = 0.5; end
 if nargin<3 || isempty(pxUm),    pxUm    = spt_default_calib('').pixUm; end
@@ -33,19 +38,28 @@ bleedOn = 'all'; if isfield(opts,'bleedFrames') && ~isempty(opts.bleedFrames), b
 % pooled organelle frames into the quality distribution the percentile threshold is read off.
 stride = 1; if isfield(opts,'stride') && ~isempty(opts.stride), stride = max(1,round(opts.stride)); end
 offset = 0; if isfield(opts,'offset') && ~isempty(opts.offset), offset = max(0,round(opts.offset)); end
+% "thr from" picks frames, not a new numbering. It used to be passed as a doubled stride, which
+% renumbered the kept frames 1,2,3... and so applied "on frames" to every other one of them: with
+% thr from odd and the gates on even, half the clean pages were ridge-tested.
+parity = 'all'; if isfield(opts,'parity') && ~isempty(opts.parity), parity = lower(char(opts.parity)); end
 info = imfinfo(sptPath);
 pages = (offset+1) : stride : numel(info);
-if isempty(pages), q = zeros(0,1); return; end
-idx  = pages(unique(round(linspace(1, numel(pages), min(numel(pages), nSample)))));
+frames = 1:numel(pages);
+switch parity
+    case 'odd',  frames = frames(mod(frames,2) == 1);
+    case 'even', frames = frames(mod(frames,2) == 0);
+end
+if isempty(frames), q = zeros(0,1); return; end
+fSel = frames(unique(round(linspace(1, numel(frames), min(numel(frames), nSample)))));
 q = zeros(0,1);
-for k = idx
+for frameIdx = fSel
+    k   = pages(frameIdx);
     f   = double(imread(sptPath, k));
     [dog, ~, dscale] = spt_dog(f, diamUm, pxUm);
     md  = median(dog(:)); madN = 1.4826*median(abs(dog(:)-md)) + 1e-6;
     thr = md + 2.0*madN;                          % light floor (k=2) = plausible candidates
     mx  = imdilate(dog, ones(5,5));
     cand = (dog >= mx) & (dog > thr);
-    frameIdx = (k - offset - 1)/stride + 1;          % page -> frame number the gate is defined on
     gateThis = strcmp(bleedOn,'all') || ...
         (strcmp(bleedOn,'odd') && mod(round(frameIdx),2)==1) || ...
         (strcmp(bleedOn,'even') && mod(round(frameIdx),2)==0);
