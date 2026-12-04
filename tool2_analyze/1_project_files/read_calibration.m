@@ -21,6 +21,13 @@ function calib = read_calibration(varargin)
 %
 % Assumes a square field of view (max of height/width). Correct or override any
 % value in the Calibration panel before running.
+%
+% RANGE CHECK. A pixel size outside 0.005-5 µm comes back NaN: the same gate as spt_tiff_calib and Tool 1's
+% settings use. A TIFF nobody calibrated still carries a resolution tag: imwrite and many exporters
+% write 72 dpi, which reads as 25400/72 = 352.8 µm per pixel. The build ranks the movie's tags above
+% the project's calibration, so that number used to win and silently rescale every distance, area
+% and diffusion coefficient of the cell. A wrong number is worse than none: NaN lets the caller fall
+% back to the project's value.
 
 ip = inputParser;
 ip.addParameter('Image','', @(s) ischar(s) || (isstring(s) && isscalar(s)));
@@ -29,6 +36,7 @@ ip.parse(varargin{:});
 imgPath = char(ip.Results.Image);
 xmlPath = char(ip.Results.XML);
 
+PIX_LO = 0.005; PIX_HI = 5;   % µm/px: below is beyond any light microscope, above is not SPT
 calib = struct('pixSizeUm',NaN,'nPix',NaN,'fovUm',NaN,'dt_s',NaN, ...
                'pixSize_src','missing','fov_src','missing','dt_src','missing');
 
@@ -42,7 +50,7 @@ if ~isempty(imgPath) && exist(imgPath,'file')==2
             nPix = max(double(info.Height), double(info.Width));   % square FOV assumed
         end
         umPerPx = local_um_per_px(info);
-        if isfinite(umPerPx) && umPerPx > 0
+        if isfinite(umPerPx) && umPerPx >= PIX_LO && umPerPx <= PIX_HI
             calib.pixSizeUm  = umPerPx;
             calib.pixSize_src = 'metadata';
             if isfinite(nPix) && nPix > 0
