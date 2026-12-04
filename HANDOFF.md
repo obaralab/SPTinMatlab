@@ -1,6 +1,6 @@
 # Handoff — SPTinMatlab
 
-**Start at §0 (2026-12-03).** It replaces the repo-state paragraph that used to be here. Sections 1–11
+**Start at §00 (2026-12-04), then §0 (2026-12-03).** Where they disagree about git, §00 wins. Sections 1–11
 (2026-09-03, Tool 1 bleedthrough / interleaved acquisition; Tool 3 Compare + Engagement) and 12–19
 (2026-09-28 onward) still hold.
 
@@ -10,6 +10,113 @@ before touching anything dual-colour. `dc_*` and `spt_*` are deliberately distin
 can sit on one MATLAB path.
 
 ### If you are here about engagement or contact-site staleness, start at §14 and §15.
+
+---
+
+## 00. Where things stand — 2026-12-04
+
+### Git: how work reaches GitHub now
+
+- **`main` is the live branch** on <https://github.com/obaralab/SPTinMatlab>. `origin/main` holds
+  everything listed below. The 2026-12-03 restart left it as one commit (`020b67e`); everything since sits on top.
+- **The checkout stays on `dual-color-tracking`** (HEAD `75ed7d1`), and the user runs the tools from it.
+  Its working tree holds main's files plus whatever is not yet committed, so `git status` there lists
+  many files that are in fact identical to main. To see what is really new, compare with main:
+  ```bash
+  for f in $(git status --porcelain | awk '{print $2}'); do git cat-file -e main:$f 2>/dev/null && { git show main:$f | cmp -s - $f || echo "DIFF $f"; } || echo "NEW  $f"; done
+  ```
+- **To commit (only when the user asks):** `git worktree add <scratch>/main_wt main`, copy the changed
+  files in, run the tests there (put the worktree first on the MATLAB path), commit on `main` with the
+  `Co-Authored-By` line, `git push origin main`, `git worktree remove`. Never commit on
+  `dual-color-tracking`, never force-push main. Before committing, check the added lines for personal
+  names and full drive paths.
+- `docs/img/lap_vs_motion.mp4` is untracked on purpose: ask before committing it.
+
+### Pushed this session (2026-12-03/04), oldest first
+
+| commit | what |
+|---|---|
+| `712e24d` | Tool 2 (curation) lists every track to click, and jumps to any cell |
+| `7c22785` | Tools 3–4 players show every molecule in the noise-reduced view (`R.detFcn`, `cellDets`) |
+| `14cb052` | `read_calibration` ignores a TIFF pixel size outside 0.005–5 µm (a 72-dpi tag read as 352.8 µm) |
+| `f1f5479` | Tools 2–4 run per-cell work on parallel workers (`spt_par_map`); Tool 3's build reads the tracks XML as text (`spt_read_tracks_xml`): 16 cells 555 s → 68 s |
+| `466f6e0` | Tool 1 leak subtraction (`spt_bleed_bg`, Detect tab › "leak": subtract) |
+| next two | The Auto threshold and the Detect-tab fixes below; then this handoff |
+
+Parallel notes: `setpref('SPTinMatlab','parallel',false)` turns workers off everywhere (that pref is
+shared with the user's own MATLAB, so tests must not set it while anything else runs).
+`cs_tessellate` stays serial by default: its k-means is multithreaded and 12 single-threaded workers
+were slower (133 s vs 111 s).
+
+### Committed and pushed 2026-12-04, after `466f6e0`
+
+Tested before the commit on main with this work in: `spt_run_tests` **104 passed, 16 skipped (need
+real datasets not on this Mac), 0 failed**; `checkcode` flags nothing of concern.
+
+1. **Detect-tab fixes** (asked for 2026-12-04):
+   - `spt_count_per_frame`: the spots/frame trace samples PAIRS of neighbouring frames and detects as
+     the run does (leak subtraction, ridge/width on the "on frames"). It used to take every 66th frame
+     of a 7860-frame movie, an even step, so it sat on one parity for ~1600 frames and drew steps.
+     The app draws one line per parity when the gates act on one.
+   - `spt_pool_quality` `opts.parity`: "thr from" odd/even used to be passed as a doubled stride,
+     which renumbered the frames and ridge-tested every other clean frame. The run
+     (`spt_process_cell`) had the same fault; both now pass `parity`.
+   - Preview draws the leak-subtracted frame (title says "leak subtracted").
+   - Tags for tests: `ridgeMax`, `thrFrom`, `bleedFrames`, `autoFalsePct` (`bleedBg` existed).
+   - Test: `tool1_track/tests/spt_leak_preview_smoke.m`.
+2. **Auto threshold** (asked for 2026-12-04): `tool1_track/2_detect/spt_auto_threshold.m`, Detect tab ›
+   Threshold › "Auto (% noise)" with a "noise ≤ % of spots" spinner (default 1).
+   - Method, in its help: per sampled frame, a noise-only copy (the frame's smooth background + random
+     noise at the spread measured from neighbouring-pixel differences in 16 × 16 blocks, away from
+     clear spots) is detected exactly as the run detects; the threshold is the lowest at which noise
+     spots / real spots ≤ target. One detection at a low floor serves every threshold (NMS and the
+     leak gate are threshold-monotone). Also reports how often a spot has a neighbour within 3 px in
+     the next frame, for spots, noise and chance.
+   - Two earlier versions failed and are recorded in the code's comments: shuffling pixels within
+     blocks (kept the molecules' photons; predicted 1 false spot/frame where there were 0.01), and
+     block MAD of the residual (10% too much noise → ~8× too many predicted false spots).
+   - Validation on `spt_simulate` movies is in the function's help table: at 1%, F1 within 0.003 of
+     the best on ordinary, sparse, dense and leak movies; Top 40% gave 0.49–0.90.
+   - Run: `cel.thrMode = 'auto'`, `cel.autoFalsePct`; no `thrAbs` → the run measures it
+     (`R.thrSrc = 'auto'`, `R.thrAuto`). Settings file and `detection_summary.csv` record it.
+   - The leak cache moved into `spt_bleed_bg` ('cacheopen' / 'cacheframe' / 'cacheclose') so the trace
+     and the auto threshold share the ~100-page medians.
+   - Test: `tool1_track/tests/spt_auto_threshold_smoke.m`.
+3. `CHANGES.md` entries for all of the above; this section.
+
+### The finding to act on next: the leak frames are noisier than the raised bar allows
+
+The user tracks spt12 cells (ch1 odd, ch3 even; only ch3 carries the mito leak) as ONE colour at
+10 ms, with: on frames = even, leak = subtract, ridge R ≤ 2, Top 40%. On `250408_VAPB_FFAT_006`
+(frames 801–1400, per frame, threshold 15.1):
+
+| | spots | on mito | sitting still on mito |
+|---|---|---|---|
+| odd (clean) | 152 | 36 | 16 |
+| even, raw | 255 | 135 | 125 |
+| even, subtract + ridge 2 | 154 | 50 | 13 |
+
+The counts balance, but the auto threshold's noise model says ~21% of the even-frame spots at 15.1
+are noise (31/frame; odd 1.9%). So roughly 30 noise spots came in while ~30 real ones were lost
+under the raised bar. `spt_bleed_bg`'s bar, `sqrt(leak / p75 of the cell)`, under-corrects. With
+Auto over all frames FFAT_006 gets threshold 22.7 (even 2.2% noise, odd 0%, but odd frames drop from
+150 to 113 spots); with "thr from odd" it gets 16.0 (odd 1%, even ~17%). FFAT_007: 12.9 / 11.1.
+The share of spots with a neighbour in the next frame is only 62–79% on these cells (92% on
+simulations) and barely moves with the threshold, so the unpartnered spots are not mostly noise.
+
+**Proposed, not started:** give the leak frames their own threshold, or better, normalise the bar
+per pixel by the measured local noise (the auto threshold already measures it per block), so each
+parity reaches the same noise share. Ask the user before building it.
+
+### Other open threads
+
+- Tool 1's Save video still draws the raw frame with leak on (only the preview shows the subtracted).
+- The spots/frame trace leaves out the alignment test (it needs every frame's skeleton).
+- Static background bumps the size of a spot look like molecules to the auto threshold's noise model
+  (simulated uneven background: 0.990 estimated real vs 0.964 actual). Immobile molecules are why it
+  does not use a temporal median for the background.
+- The validation scripts lived in a temporary scratch folder and are gone; the numbers are in the
+  function's help and in `CHANGES.md`. `spt_auto_threshold_smoke` re-checks the core claims.
 
 ---
 
