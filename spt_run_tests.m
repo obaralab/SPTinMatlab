@@ -2,9 +2,10 @@ function results = spt_run_tests(which)
 %SPT_RUN_TESTS  Run the toolkit's tests and say which pass. Use it after changing any code.
 %
 % IN PLAIN WORDS
-%   Every file whose name ends in _smoke.m is a test: it builds a small example (usually simulated,
-%   so the right answer is known), runs some of the code on it, and stops with an error if the
-%   result is wrong. This runs them and prints one line per test:
+%   Every file whose name ends in _smoke.m is a test, except in hidden folders such as .git and
+%   .claude. A test builds a small example (usually simulated, so the right answer is known), runs
+%   some of the code on it, and stops with an error if the result is wrong. This runs them and
+%   prints one line per test:
 %     PASS   the test ran and every check held
 %     SKIP   the test needs a real dataset that is not on this computer, so it did nothing
 %     FAIL   something is wrong; the message says what
@@ -28,7 +29,10 @@ restorePath = onCleanup(@() path(saved));
 folders = strsplit(saved, pathsep);
 bare = strjoin(folders(~startsWith(folders, root)), pathsep);   % the path without the toolkit
 ff = dir(fullfile(root, '**', '*_smoke.m'));
-ff = ff(~contains({ff.folder}, [filesep '.git']));
+% Not in a hidden folder under the toolkit: .git, and .claude, where Claude Code keeps worktrees,
+% whole copies of the toolkit whose tests would otherwise run again (and test this copy's code).
+rel = cellfun(@(f) f(numel(root) + 1:end), {ff.folder}, 'UniformOutput', false);
+ff = ff(~cellfun(@(r) any(startsWith(strsplit(r, filesep), '.')), rel));
 switch lower(char(which))
     case '',      keep = true(size(ff));
     case 'tool1', keep = contains({ff.folder}, 'tool1_track');

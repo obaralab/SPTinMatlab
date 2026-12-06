@@ -16,9 +16,10 @@ toolkits can sit on one MATLAB path.
 ## 000. Two colours: stages A to E, and the dcSPT tool — 2026-12-05
 
 - **Where:** branch `dual-colour-stage-a`, cut from `main` at `e309d1d`, checked out in the worktree
-  `.claude/worktrees/dual-colour-stage-a`. It holds all five stages. **Committed on `main`** on
-  2026-12-05, as the one commit that adds this line, and **not pushed** to GitHub then. The
-  `dual-color-tracking` checkout the user runs the tools from does not have it yet.
+  `.claude/worktrees/dual-colour-stage-a`. It holds all five stages. **Committed on `main` as
+  `788be8d` and pushed** on 2026-12-05. The same day `main`'s files were written into the
+  `dual-color-tracking` checkout's working tree, which the user runs the tools from. The two branches
+  share no history, so that was no merge and no commit there; see §00 for how that checkout works.
 - **Stage A:** each colour keeps its own pages (`frameStride`, `frameOffset`), time origin (`t0`)
   and movie. That runs from Tool 1 through Tool 2's filtered and curated files and the build
   (`Tracks(k).timeBase`) to every player. `spt_time_base` (tool1_track/1_read_files) is the one rule.
@@ -113,6 +114,8 @@ toolkits can sit on one MATLAB path.
   - After the dcSPT tool (Pairs moved out of Tool 3, four tests moved to `tool3_dcspt/tests`):
     111 passed, 16 skipped, 0 failed, the full suite.
   - After E (`spt_dcspt_files_smoke` new): 112 passed, 16 skipped, 0 failed, the full suite.
+  - `spt_run_tests` now skips hidden folders (`.git`, `.claude`). Run from the checkout, it used to
+    find the worktrees' copies of the tests too and run them again; it now finds the 128 once.
   - `spt_build_parallel_smoke`'s field list now ends in `timeBase`, `pairing`.
   - The A test's seconds check now loads a seconds build. A frame build keeps its frames whatever the
     dropdown says.
@@ -126,8 +129,8 @@ toolkits can sit on one MATLAB path.
 - **Real data:** stage E was checked on one cell of a dcSPT project (above). Stages A–D have not
   been tried on real data: 261113 (RingTIRF red/far-red) has not been tracked in two colours. When
   it is, each movie's `split_registered/<movie>_log.txt` gives its registration record.
-- **Next:** all five stages of `docs/DUAL_COLOUR_PLAN.md` §7 are built and committed. Only with the
-  user's go-ahead: push `main`, and track 261113 in two colours to try stages A–D on real data.
+- **Next:** all five stages of `docs/DUAL_COLOUR_PLAN.md` §7 are built and pushed. Only with the
+  user's go-ahead: track 261113 in two colours to try stages A–D on real data.
 
 ---
 
