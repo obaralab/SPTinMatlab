@@ -36,15 +36,21 @@ st.minLocs= getf(opts,'minLocsPerWin',1000);  % per-window tracked-loc floor for
 st.contactUm = getf(opts,'contactUm',0.15);
 st.mipDir = getf(opts,'mipDir', fullfile(anaDir,'mips'));
 st.segResolver = getf(opts,'segResolver',[]);
-% LOCAL BACKGROUND is the default detector, on every project. All three use the support as the
+% PEAKS is the default detector since 2026-12-05: every local maximum of the density at least k x
+% the median density over the VISITED support (where the molecules actually went), k = 6, a site per
+% maximum (150 nm apart at least), and - with min tracks 2 - at least two different tracks in it.
+% Checked on an advisor's 307 hand-picked VAPB sites (24 whole-movie maps): it finds 92% of the
+% hand sites that had 2+ tracks, and reports more sites than were picked, which is intended. Local
+% background, the default before it, passed ~260 sites per cell there (4% of them hand-picked).
+% The other three use the support as the
 % detection DOMAIN and differ only in the reference: 'local' compares each peak with its own
 % large-scale neighbourhood (σ=40 px), so a faint site beside a bright one is judged on its own
 % surroundings and nothing depends on the global shape of the support. 'ermc' is the only one with a
 % false-positive rate attached, but it needs a REAL support segmentation — against a support derived
 % from the localizations it is judging, its null is close to circular — and 'relative' has no
 % background in it at all, so one bright site raises the bar for every other site in the window.
-% Both stay selectable; neither is what happens when you touch nothing.
-st.method = 'local';  st.sens = 0.15;  st.MC = 300;  st.minArea = 3;   % more MC runs -> steadier per-window cutoff
+% All stay selectable.
+st.method = 'peaks';  st.sens = 6;  st.MC = 300;  st.minArea = 3;   % more MC runs -> steadier per-window cutoff
 % clip 1.0 = min-max, which is what his imshow(SF*(imG-min), turbo) does. Anything lower
 % saturates the top of the range, so a moderate peak takes the colour of the brightest site.
 st.clip = 1.0;  st.alpha = 1;  st.src = 'tracked';  st.scaleMode = 'density';  st.cbInfo = '';   % default: tracked-only density (excludes single-frame noise)
@@ -83,7 +89,7 @@ applyCellCalib(1);                             % st.FOV / st.binNm / st.grid / s
 
 % per-cell state
 st.aX=[]; st.aY=[]; st.aF=[]; st.aMD=[]; st.haveMD=false; st.nDet=0; st.nAll=0; st.aT=[];   % st.aT = per-localization track id
-st.splitPeaks=true; st.minEnrich=1.0; st.minTracks=1; st.minSiteLocs=0;   % detection-quality gates (1.0/1 = off)
+st.splitPeaks=true; st.minEnrich=1.0; st.minTracks=2; st.minSiteLocs=0;   % detection-quality gates (1.0 = off; min tracks 2: one parked molecule is not a site)
 st.wdbg={}; st.wgate={};   % per-window detection intermediates, so a near-miss can be explained
 % st.sites{w} column map (widened to carry per-site stats through add/remove/reorder):
 SC = struct('x',1,'y',2,'flag',3,'manual',4,'peak',5,'pval',6,'enr',7,'nloc',8,'ntrk',9,'stab',10,'area',11,'dwell',12);
@@ -139,10 +145,13 @@ uilabel(rA,'Text','method','HorizontalAlignment','right');
 % can DECLARE an ER channel and have no ER files (an empty er_seg/), in which case supportKey is
 % still 'er' and the null is scattered within a mask derived from the localizations. Deciding the
 % label from supportKey alone gets that case exactly wrong, which is why it is decided later.
-ddMeth = uidropdown(rA,'Tag','method','Items',{'ER Monte-Carlo','Local background','Relative'}, ...
-    'ItemsData',{'ermc','local','relative'},'Value',st.method,'ValueChangedFcn',@(s,e) onMeth(), ...
-    'Tooltip',['All three threshold the SAME smoothed density and differ only in what they compare ' ...
+ddMeth = uidropdown(rA,'Tag','method','Items',{'ER Monte-Carlo','Local background','Relative','Peaks × visited ER'}, ...
+    'ItemsData',{'ermc','local','relative','peaks'},'Value',st.method,'ValueChangedFcn',@(s,e) onMeth(), ...
+    'Tooltip',['All four threshold the SAME smoothed density and differ only in what they compare ' ...
                'it against — the status line prints that number for whichever is selected. ' ...
+               'PEAKS (the default): each local maximum at least k × the median density over the ' ...
+               'VISITED support, where the molecules actually went; one site per maximum, 150 nm ' ...
+               'apart at least. Calibrated on an advisor''s hand-picked sites. ' ...
                'MONTE-CARLO: the localizations re-scattered at random inside the support; the ' ...
                'threshold is the α quantile of the null''s peak densities. One number per window, ' ...
                'and the only option with a false-positive rate attached — but it needs a REAL ' ...
@@ -158,7 +167,8 @@ ddMeth = uidropdown(rA,'Tag','method','Items',{'ER Monte-Carlo','Local backgroun
 % picker reports a near-miss against — there appeared to be no way to move that threshold at all.
 % sensLabels() names it for the method in force; see there for what each one does.
 lblSens = uilabel(rA,'Tag','sensLabel','Text','cutoff α','HorizontalAlignment','right');
-eSens = uispinner(rA,'Tag','sens','Limits',[0 1],'Value',st.sens,'Step',0.01, ...
+[sLim, sStep] = sensRange(st.method);
+eSens = uispinner(rA,'Tag','sens','Limits',sLim,'Value',st.sens,'Step',sStep, ...
     'ValueChangedFcn',@(s,e) onSens());
 sensLabels();                                % name it for the method in force, and fill its tooltip
 uilabel(rA,'Text','contact µm','HorizontalAlignment','right');
@@ -547,10 +557,10 @@ onCell();
             ddMeth.Value = v;
             ddMeth.Tooltip = ['This project has NO support segmentation, so "Support Monte-Carlo" ' ...
                 'would scatter its null inside a mask derived from the same localizations it is ' ...
-                'judging — close to circular, and it understates enrichment. Local background is ' ...
-                'the default here for that reason: it compares each peak with its own ' ...
-                'neighbourhood and does not depend on the support''s shape. Relative thresholds ' ...
-                'on a fraction of the window''s brightest peak.'];
+                'judging — close to circular, and it understates enrichment. Peaks (the default) ' ...
+                'and Local background do not depend on the support''s shape: Peaks divides by the ' ...
+                'median over the pixels the molecules visited, Local by each pixel''s own ' ...
+                'neighbourhood. Relative thresholds on a fraction of the window''s brightest peak.'];
         end
         kS = find(strcmp(st.keys, st.supportKey), 1);
         if ~isempty(kS) && numel(chkChan) >= kS && isgraphics(chkChan(kS)) ...
@@ -1085,6 +1095,13 @@ onCell();
                     bgMed, nmed, Dthr, st.sens, pkobs, mean(nm>=pkobs));
             elseif strcmp(st.method,'ermc')
                 st.cbInfo = sprintf('support bg %.3g loc/bin · run Detect to scatter the MC null and get its cutoff', bgMed);
+            elseif strcmp(st.method,'peaks')
+                rcw=windowRaw(w); occ=imgaussfilt(double(rcw>0),60/st.binNm)>0.05; vis=occ & erm; if ~any(vis(:)), vis=occ; end
+                bgV=median(D(vis)); if isempty(bgV)||~(bgV>0), bgV=eps; end; thr=max(st.sens,1)*bgV;
+                if thr<=top, plot(axCbar,[0 1],[thr thr],'-','Color',[0.9 0.1 0.1],'LineWidth',2.2); end
+                st.cbInfo = sprintf(['support bg %.3g loc/bin (enr× divides by this) · visited-ER median %.3g ' ...
+                    '(%.0f%% of the support) → cutoff %.1f× = %.3g loc/bin · window peak %.3g'], ...
+                    bgMed, bgV, 100*nnz(vis)/max(nnz(erm),1), max(st.sens,1), thr, pkobs);
             elseif strcmp(st.method,'relative')
                 thr=max(min(st.sens,1),0.02)*pkobs; if thr<=top, plot(axCbar,[0 1],[thr thr],'-','Color',[0.9 0.1 0.1],'LineWidth',2.2); end
                 st.cbInfo = sprintf(['support bg %.3g loc/bin (enr× divides by this) · cutoff %.2f× the ' ...
@@ -1241,6 +1258,8 @@ onCell();
             case 'local'
                 s = sprintf('%.3g = %.1f × local bg %.3g here (σ=40 px blur)', ...
                             thr, 1+4*max(min(st.sens,1),0), D.bgPix(ri,ci));
+            case 'visited'
+                s = sprintf('%.3g = %.1f × the median %.3g over the visited ER', thr, max(st.sens,1), D.bgPix);
             otherwise
                 s = sprintf('%.3g = the α %.3g cutoff of the MC null', thr, st.sens);
         end
@@ -1468,6 +1487,7 @@ onCell();
             case 'ermc',     p.alpha=max(min(st.sens,1),1e-4);
             case 'relative', p.relFrac=max(min(st.sens,1),0.02);
             case 'local',    p.localK=1+4*max(min(st.sens,1),0);
+            case 'peaks',    p.peakK=max(st.sens,1); p.peakSepPx=max(1,150/st.binNm); p.visitSigPx=60/st.binNm;   % 150 nm apart; visited = 60 nm blur
         end
     end
 
@@ -1492,7 +1512,10 @@ onCell();
     end
     function onMeth()
         st.method=ddMeth.Value;
-        switch st.method, case 'ermc', eSens.Value=0.01; case 'relative', eSens.Value=0.5; case 'local', eSens.Value=0.15; end
+        [lim, stp] = sensRange(st.method);
+        switch st.method, case 'ermc', v=0.01; case 'relative', v=0.5; case 'local', v=0.15; otherwise, v=6; end
+        eSens.Limits = [min(lim(1),eSens.Value) max(lim(2),eSens.Value)];   % widen first: Value must stay inside
+        eSens.Value = v; eSens.Limits = lim; eSens.Step = stp;
         st.sens=eSens.Value; sensLabels();
         if strcmp(st.scaleMode,'sigp') && ~strcmp(st.method,'ermc'), ddScale.Value='density'; st.scaleMode='density'; end
         drawDetail();
@@ -1505,6 +1528,14 @@ onCell();
         % standing for two unrelated thresholds, and neither is an α.
         if isempty(lblSens) || ~isgraphics(lblSens) || isempty(eSens) || ~isgraphics(eSens), return; end
         switch st.method
+            case 'peaks'
+                lblSens.Text = 'cutoff ×ER';
+                tip = ['PEAKS cutoff: a local maximum of the density is a site when it is at least this ' ...
+                       'many times the median density over the VISITED ER — the support pixels the ' ...
+                       'molecules actually reached in this window. 6 = six times. LOWER = more sites. ' ...
+                       'Calibrated on whole-movie maps of an advisor''s 307 hand-picked VAPB sites: at ' ...
+                       '6, with min tracks 2, it found 92% of those with two or more tracks; at 5, 96%. ' ...
+                       'A short window has fewer localizations and noisier peaks, so check it there.'];
             case 'relative'
                 lblSens.Text = 'cutoff ×peak';
                 tip = ['RELATIVE cutoff: a pixel is above threshold when its density exceeds this ' ...
@@ -1531,6 +1562,11 @@ onCell();
         eSens.Tooltip = tip;
     end
     function onSims(), st.MC=round(eSims.Value); st.wnull=cell(1,st.nW); drawDetail(); end   % M changed -> null cache stale
+    function [lim, stp] = sensRange(m)
+        % The cutoff control's range: a fraction (α, ×peak, local's 0-1) for three detectors, a
+        % multiple of the visited-ER median for Peaks.
+        if strcmp(m,'peaks'), lim = [1 100]; stp = 0.5; else, lim = [0 1]; stp = 0.01; end
+    end
     function onContrast(), st.clip=eContrast.Value; drawThumbAll(); drawDetail(); end
 
     function onSig()

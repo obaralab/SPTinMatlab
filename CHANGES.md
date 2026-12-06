@@ -403,6 +403,19 @@ Test: `tool2_analyze/tests/spt_two_colour_ui_smoke.m`.
   - `spt_track_states` adds a state and a confinement ratio to every localization.
   - `spt_step_states` gives D at every step and where it changes.
 - **Contact sites:**
+  - **A new default detector, Peaks** (2026-12-05; `cs_detect` method `'peaks'`). A site is a local
+    maximum of the 60 nm density at least 6× the median density over the VISITED ER (the support
+    pixels the molecules reached), one per maximum 150 nm apart, with at least 2 tracks in its
+    150 nm disc (min tracks now defaults to 2). The cut-off is the spinner, 1–100.
+    - **Why:** checked against an advisor's 307 hand-picked VAPB sites (24 cells). 99% sit on a
+      density maximum. At 6× with 2 tracks it finds 87% of the hand sites that had 2+ tracks (78% of
+      all) and reports about three sites per hand-picked one, on purpose. The old default (1.6× a
+      local background) passed about 260 sites per cell there, 4% of them hand-picked.
+    - **The background does not move with the mask.** `minEnrich` divides by the support median,
+      so a filled outline or ER mask changes its scale (the same sites needed 25–32× there); the
+      visited median does not.
+    - Calibrated on whole-movie maps. A short window has fewer localizations; check the cut-off there.
+    - Test: `tool3_contactsites/tests/cs_detect_peaks_smoke.m`.
   - `cs_confine_sites` finds sites from what molecules do: confined episodes, chained in space and
     time, seen in at least 2 tracks.
   - `cs_dwell_manual` keeps visits marked by hand on the distance-to-centre plot.

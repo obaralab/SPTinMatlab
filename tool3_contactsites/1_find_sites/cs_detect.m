@@ -10,7 +10,7 @@ function [xy, dens, dthr, stats, dbg] = cs_detect(rawCounts, erMask, sig, method
 %
 % HOW TO CALL IT
 %   [xy, dens, threshold, stats] = cs_detect(counts, erMask, sigmaPx, method, p)
-%   method: 'ermc' | 'local' | 'relative'
+%   method: 'peaks' | 'ermc' | 'local' | 'relative'
 %
 % EXAMPLE
 %   [xy, dens] = cs_detect(counts, erMaskOnGrid, 2, 'ermc', struct('alpha', 0.01));
@@ -31,7 +31,20 @@ function [xy, dens, dthr, stats, dbg] = cs_detect(rawCounts, erMask, sig, method
 %   sig       : Gaussian sigma (px) for the detection-scale smoothing. The pipeline uses 2, the
 %               scale the advisor's own density was built at (60 nm at a 30 nm bin); it used to
 %               default to 8, which is wider than a contact site.
-%   method    : 'ermc' | 'local' | 'relative'.
+%   method    : 'peaks' | 'ermc' | 'local' | 'relative'.
+%               'peaks' (the picker's default since 2026-12-05): every local maximum of the density
+%               at least peakK x the median density over the VISITED support - the pixels the
+%               molecules actually reached (the occupancy blurred at visitSigPx, above 0.05), not
+%               the whole mask. The visited set does not follow the detection sigma: blurred at 8 px,
+%               an isolated occupied bin falls to 0.0025 and almost nothing counts as visited.
+%               Maxima closer than peakSepPx keep the higher one. A site's footprint is the disc of
+%               radius peakSepPx around its maximum; that is what nLocs and the picker's distinct-
+%               track gate count. Checked against an advisor's 307 hand-picked VAPB sites (24 cells,
+%               the same 30 nm / sigma 60 nm map): 99% sit on such a maximum; with at least 2 tracks
+%               per site, peakK = 6 finds 92% of the hand sites that have 2+ tracks, and the cut
+%               chosen on 23 cells transferred to the 24th unchanged. A ratio to the VISITED median
+%               does not move with the mask: a filled or ER-wide support adds unvisited pixels and
+%               lowers the median, which is why minEnrich on the same sites came out 25-32x.
 %   dbg       : (5th output) the intermediates — .bwThr (above threshold AND in the support),
 %               .bwOpen (after the minArea speck removal), .L (labelled regions after splitting),
 %               .dthr, .bgMed, .minArea. For callers that must explain why a particular pixel did
@@ -39,6 +52,7 @@ function [xy, dens, dthr, stats, dbg] = cs_detect(rawCounts, erMask, sig, method
 %               explanation comes to disagree with the detection it claims to explain.
 %   p         : struct of knobs:
 %       alpha (0.01), M (100), minArea (3 px), localSig (40), localK (1.6), relFrac (0.5)
+%       peakK (6), peakSepPx (5 = 150 nm at a 30 nm bin), visitSigPx (2 = 60 nm) - 'peaks' only
 %       Dthr        — caller-supplied cached MC cutoff (skips re-running the null)
 %       nullMax     — the M Monte-Carlo peak maxima (for per-site p-values; from cs_mc_threshold)
 %       splitPeaks  (true)  — marker-controlled watershed so two touching real peaks become two sites
@@ -66,7 +80,7 @@ function [xy, dens, dthr, stats, dbg] = cs_detect(rawCounts, erMask, sig, method
 %             .thrPix  what each pixel was compared against - scalar (ermc, relative) or MAP (local)
 %             .bgPix   the reference the threshold was built from, where it differs: the window peak
 %                      for relative, the sigma=40 local-background map for local, [] for ermc
-%             .bgKind  'mc' | 'peak' | 'local'
+%             .bgKind  'mc' | 'peak' | 'local' | 'visited'
 %           .bgMed is a DIFFERENT number from all of these: the median density over the support,
 %           which is the denominator of .enrich and is the same for every method.
 
@@ -111,6 +125,12 @@ switch lower(method)
         k  = getf(p,'localK',1.6);
         bw = (dens > k * bg) & erMask;
         thrPix = k * bg; bgPix = bg; bgKind = 'local';
+    case 'peaks'
+        vis = visitedSupport(rawCounts, erMask, getf(p,'visitSigPx',2));
+        bgV = median(dens(vis)); if ~(bgV > 0), bgV = eps; end
+        dthr = getf(p,'peakK',6) * bgV;
+        bw = (dens >= dthr) & vis;
+        thrPix = dthr; bgPix = bgV; bgKind = 'visited';
     otherwise
         dthr = cs_mc_threshold(rawCounts, erMask, sig, getf(p,'alpha',0.01), getf(p,'M',100));
         bw = (dens > dthr) & erMask;
@@ -126,6 +146,11 @@ dbg = struct('bwThr',bw, 'bwOpen',[], 'L',[], 'dthr',dthr, 'bgMed',NaN, 'minArea
 dbg.minArea = max(1, round(getf(p,'minArea',3)));
 bw = bwareaopen(bw, dbg.minArea);                            % drop specks
 dbg.bwOpen = bw;
+
+if strcmpi(method, 'peaks')
+    [xy, stats, dbg] = peakSites(dens, rawCounts, bw, erMask, p, dbg);
+    return
+end
 
 % --- split touching peaks so two real maxima don't collapse into one centroid ---
 if getf(p,'splitPeaks',true)
@@ -173,6 +198,58 @@ if minSep > 0 && size(xy,1) > 1
     xy = xy(keep,:); stats = stats(keep);
     dbg.nMerged = nnz(~keep);
 end
+end
+
+% =========================================================================
+function vis = visitedSupport(rawCounts, erMask, sig)
+% Where the molecules actually went: the occupancy (any localization in a bin) blurred at sig
+% (visitSigPx, 60 nm at the 30 nm bin, as calibrated), above 0.05, inside the support. Falls back to the occupancy alone when the two do
+% not overlap (a mask from another frame or field), and to the support when nothing was seen at all.
+occ = imgaussfilt(double(rawCounts > 0), sig) > 0.05;
+vis = occ & erMask;
+if ~any(vis(:)), vis = occ; end
+if ~any(vis(:)), vis = erMask; end
+end
+
+% =========================================================================
+function [xy, stats, dbg] = peakSites(dens, rawCounts, bw, erMask, p, dbg)
+% 'peaks': one site per local maximum above the cut, the higher of two within peakSepPx kept, each
+% with the disc of radius peakSepPx around it as its footprint. The effect-size gates (minEnrich,
+% minSiteLocs) apply as for the other methods; enrich divides by the support median like theirs.
+sep = max(1, getf(p,'peakSepPx',5));
+% enr x divides by the support median as for every method. A support that is mostly unvisited (a
+% filled cell outline over sparse ER) has a median of 0; the other methods then divide by the median
+% ABOVE threshold, which puts half the sites under minEnrich 1. Here the visited median stands in.
+bgMed = median(dens(erMask)); if ~(bgMed>0), bgMed = dbg.bgPix; end; if ~(bgMed>0), bgMed = eps; end
+dbg.bgMed = bgMed;
+nullMax = getf(p,'nullMax',[]); minEnrich = getf(p,'minEnrich',1.0); minLocs = getf(p,'minSiteLocs',0);
+peakFrac = getf(p,'peakFrac',0.80);
+[H, W] = size(dens);
+pk = find(imregionalmax(dens) & bw);
+[~, o] = sort(dens(pk), 'descend'); pk = pk(o);
+[ry, rx] = ind2sub([H W], pk);
+keep = true(numel(pk), 1);
+for i = 1:numel(pk)
+    if ~keep(i), continue; end
+    near = hypot(rx - rx(i), ry - ry(i)) < sep;
+    near(1:i) = false; keep(near) = false;
+end
+pk = pk(keep); rx = rx(keep); ry = ry(keep);
+r = ceil(sep); [dx, dy] = meshgrid(-r:r, -r:r); inDisc = hypot(dx, dy) <= sep; dx = dx(inDisc); dy = dy(inDisc);
+L = zeros(H, W);
+xy = zeros(0,2);
+stats = struct('peak',{},'pval',{},'enrich',{},'nLocs',{},'areaPx',{},'pixels',{});
+for i = 1:numel(pk)
+    cx = rx(i) + dx; cy = ry(i) + dy; ok = cx >= 1 & cx <= W & cy >= 1 & cy <= H;
+    px = sub2ind([H W], cy(ok), cx(ok));
+    v = dens(pk(i)); enr = v / bgMed; nl = sum(rawCounts(px));
+    if enr < minEnrich || nl < minLocs, continue; end
+    pv = NaN; if ~isempty(nullMax), pv = mean(nullMax >= v); end
+    xy(end+1,:) = peakCentre(dens, px, peakFrac);                                          %#ok<AGROW>
+    stats(end+1) = struct('peak',v,'pval',pv,'enrich',enr,'nLocs',nl,'areaPx',numel(px),'pixels',px); %#ok<AGROW>
+    free = px(L(px) == 0); L(free) = numel(stats);
+end
+dbg.L = L;
 end
 
 % =========================================================================

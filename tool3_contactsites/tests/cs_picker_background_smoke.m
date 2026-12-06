@@ -63,8 +63,8 @@ assert(~isempty(meth), 'the method dropdown was not found'); meth = meth(1);
 status = statusLabel(fig);
 
 %% (1)+(2) every method states a support background, and the three readouts differ ------------------
-seen = struct('relative','','local','','ermc','');
-for m = {'relative','local','ermc'}
+seen = struct('relative','','local','','ermc','','peaks','');
+for m = {'relative','local','ermc','peaks'}
     setDrop(meth, m{1});
     press(fig,'Detect win');
     txt = char(string(status.Text));
@@ -81,6 +81,8 @@ assert(~strcmp(seen.relative, seen.local) && ~strcmp(seen.local, seen.ermc), ...
     ['switching method did not change the background readout, so it is describing something other ' ...
      'than the detector that is running.']);
 assert(contains(seen.relative,'peak'), 'Relative does not say its cutoff comes from the window peak: %s', seen.relative);
+assert(contains(seen.peaks,'visited-ER median') && ~strcmp(seen.peaks, seen.local), ...
+    'Peaks does not say its cutoff is a multiple of the visited-ER median: %s', seen.peaks);
 assert(contains(seen.local,'\sigma=40') || contains(seen.local,char(963)), ...
     'Local does not say its background is the per-pixel blur: %s', seen.local);
 

@@ -152,6 +152,27 @@ toolkits can sit on one MATLAB path.
   pushed; written into the `dual-color-tracking` checkout's working tree as before.
 - **Not checked on real data:** FFAT_006 has to be run again in the app, on Auto, to see the effect.
 
+### Contact sites: the Peaks detector, calibrated on the advisor's hand-picked sites — 2026-12-05
+
+- **Reference:** the advisor's published VAPB dataset (kept outside the repo): 24 cells, 307 sites
+  clicked by hand on a 30 nm / σ 60 nm whole-movie density map, outlines drawn freehand.
+- **Found:** 99% of hand sites sit on a density maximum. The best single rule is the peak over the
+  cell's median density on the visited ER; the cut chosen on 23 cells was 8.7–9.3× for every held-out
+  cell (F1 ~0.55). The ceiling is the hand picks: their number per cell is unrelated to the number of
+  strong peaks (r ~0.1). The tool's old default (local, 1.6×) passed ~260 sites a cell; its calibrated
+  gates reached F1 0.46–0.49; the outline rule matches the hand outlines (IoU 0.68). Deff does not
+  mark sites; `cs_confine_sites` finds 29% of them.
+- **The user's choice:** more sites than the advisor is fine, and a site needs 2+ tracks. So the
+  default is Peaks at 6× with min tracks 2 (87% of the 2+-track hand sites with the tool's own code).
+- **Code:** `cs_detect` method `'peaks'` (`peakSites`, `visitedSupport`); the picker's method list,
+  cut-off range per method (`sensRange`), colour-bar readout and spot explanation. Tests:
+  `cs_detect_peaks_smoke` (new); `cs_picker_support_smoke` and `cs_picker_background_smoke`
+  updated for the fourth method and the new default. Contact-sites suite: 26 passed, 5 skipped.
+- Committed on `main` after `190b2ff` and pushed; written into the `dual-color-tracking` checkout's
+  working tree as before.
+- Site counts rise with a cell's localizations (r 0.6 on the advisor's data): compare sites per area
+  of visited ER, or subsample to equal localizations.
+
 ---
 
 ## 00. Where things stand — 2026-12-04

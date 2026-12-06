@@ -15,9 +15,9 @@ function cs_picker_support_smoke()
 %   4. IT IS NOT THE PER-WINDOW FLOOR. "min locs/win" warns and gates nothing; the two are different
 %      numbers and were easy to confuse.
 %   5. NO SUPPORT SEGMENTATION => NOT the Monte-Carlo null by default. Its null region would be
-%      derived from the same localizations it is judging. 'local' compares each peak with its own
-%      neighbourhood instead. The MC stays SELECTABLE — weak is not meaningless — and a project
-%      that HAS a real support mask still defaults to it, which is the case it was built for.
+%      derived from the same localizations it is judging. The default, 'peaks', divides by the
+%      median over the pixels the molecules visited instead. The MC stays SELECTABLE — weak is not
+%      meaningless — for a project with a real support mask, the case it was built for.
 %
 % Synthetic; reads no dataset.
 
@@ -102,9 +102,9 @@ assert(~isempty(meth), 'the method dropdown was not found');
 assert(strcmp(meth(1).Items{1},'Support Monte-Carlo'), ...
     'the method still reads "%s" on a project with no ER segmentation', meth(1).Items{1});
 % Renaming Items must not corrupt the Items<->ItemsData mapping. (This used to assert the Value
-% stayed 'ermc'; the value now deliberately moves to 'local' — see assertion 5 — so what is
+% stayed 'ermc'; the value now deliberately is 'peaks' — see assertion 5 — so what is
 % guarded here is the mapping, which is what renaming could actually break.)
-assert(isequal(meth(1).ItemsData(:)', {'ermc','local','relative'}), ...
+assert(isequal(meth(1).ItemsData(:)', {'ermc','local','relative','peaks'}), ...
     'renaming the first item disturbed ItemsData: %s', strjoin(meth(1).ItemsData, ', '));
 assert(numel(meth(1).Items) == numel(meth(1).ItemsData), ...
     'Items (%d) and ItemsData (%d) are no longer the same length', numel(meth(1).Items), numel(meth(1).ItemsData));
@@ -112,11 +112,12 @@ assert(any(strcmp(meth(1).ItemsData, meth(1).Value)), ...
     'the dropdown Value "%s" is not one of its ItemsData keys', meth(1).Value);
 
 %% (5) with no support segmentation the method must NOT default to the Monte-Carlo null ---------------
-% All three methods use the support as the detection DOMAIN; what differs is the null. ER-MC
+% All four methods use the support as the detection DOMAIN; what differs is the null. ER-MC
 % scatters points inside the support — sound against a real ER mask, close to circular against one
-% derived from the very localizations being judged. 'local' compares each peak with its own
-% neighbourhood and does not depend on the support's shape.
-assert(strcmp(meth(1).Value,'local'), ...
+% derived from the very localizations being judged. 'peaks' (the default since 2026-12-05) divides
+% by the median over the pixels the molecules visited, and 'local' compares each peak with its own
+% neighbourhood; neither depends on the support's shape.
+assert(strcmp(meth(1).Value,'peaks'), ...
     ['with no support segmentation the method defaulted to "%s". The derived support is built from ' ...
      'the same localizations the MC null would be judging, so it must not be what happens when the ' ...
      'user touches nothing.'], meth(1).Value);
@@ -130,9 +131,13 @@ assert(any(strcmp(meth(1).ItemsData,'ermc')), ...
 % "explain spot" reports a near-miss against — it looked as though no control for that cutoff
 % existed. The label matters MOST here, because assertion (5) has just moved the method by itself.
 lblFor = @() char(string(cutoffLabel(fig).Text));
-assert(contains(lblFor(),'local'), ...
-    ['the cutoff control reads "%s" after the method defaulted to LOCAL. It is a multiple of local ' ...
-     'background here, not an α — and nothing told the user the method moved.'], lblFor());
+assert(contains(lblFor(),'ER'), ...
+    ['the cutoff control reads "%s" with the method on PEAKS. It is a multiple of the visited-ER ' ...
+     'median there, not an α.'], lblFor());
+spn = cutoffSpin(fig);
+assert(spn.Value == 6 && spn.Limits(2) > 1, ...
+    'on Peaks the cutoff should start at 6 (times the visited-ER median) with room above 1; it is %g in [%g %g]', ...
+    spn.Value, spn.Limits(1), spn.Limits(2));
 setDrop(meth(1), 'relative');
 assert(contains(lblFor(),'peak'), ...
     'on Relative the cutoff control reads "%s"; it is a fraction of the window PEAK', lblFor());
@@ -143,6 +148,11 @@ setDrop(meth(1), 'ermc');
 assert(contains(lblFor(),char(945)), ...
     'on Monte-Carlo the cutoff control reads "%s"; there it really is an α', lblFor());
 setDrop(meth(1), 'local');
+assert(contains(lblFor(),'local') && spn.Limits(2) == 1 && abs(spn.Value - 0.15) < 1e-12, ...
+    'on Local the cutoff should read as ×local in [0 1] at 0.15; it reads "%s", %g in [%g %g]', ...
+    lblFor(), spn.Value, spn.Limits(1), spn.Limits(2));
+setDrop(meth(1), 'peaks');
+assert(spn.Value == 6 && contains(lblFor(),'ER'), 'switching back to Peaks should restore the 6x cutoff');
 
 %% (7) NO CONTROL MAY BE SQUASHED BY A WRAPPED ROW ------------------------------------------------------
 % uigridlayout does not complain when a row has more children than columns. It GROWS the grid — the
@@ -223,14 +233,14 @@ if ~isempty(kSup2)
          'then pass for the wrong reason — because nothing is ever drawn — rather than because the ' ...
          'derived support is refused.']);
 end
-% LOCAL IS THE DEFAULT EVERYWHERE, with or without a real support. This used to assert 'ermc' here,
-% on the reasoning that a project with a genuine ER mask is the case the Monte-Carlo was designed
-% for. That is still true of the METHOD; it is not a reason to make it the default. Local judges each
-% peak against its own neighbourhood, so a faint site beside a bright one is not held to the bright
-% one's standard, and its result does not move when the support's global shape changes. The MC stays
-% one click away and keeps its p-values — what changed is that choosing it is now a choice.
-assert(~isempty(meth2) && strcmp(meth2(1).Value,'local'), ...
-    ['the default detector is "%s"; it is LOCAL BACKGROUND on every project, support or not.'], meth2(1).Value);
+% PEAKS IS THE DEFAULT EVERYWHERE, with or without a real support (since 2026-12-05; Local before
+% it, ermc before that). A project with a genuine ER mask is still the case the Monte-Carlo was
+% designed for, which is a reason to offer it, not to default to it. Peaks divides by the median over
+% the pixels the molecules visited, so its result does not move when the support's shape changes,
+% and it was calibrated on an advisor's hand-picked sites; Local, on the same sites, passed ~260 a
+% cell. The MC stays one click away and keeps its p-values.
+assert(~isempty(meth2) && strcmp(meth2(1).Value,'peaks'), ...
+    ['the default detector is "%s"; it is PEAKS on every project, support or not.'], meth2(1).Value);
 assert(any(strcmp(meth2(1).ItemsData,'ermc')), ...
     'the Monte-Carlo option was removed rather than un-defaulted on a project that HAS a support');
 % ...and on this project, which has a real ER mask, choosing it must NOT raise the circular-null
