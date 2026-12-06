@@ -1,15 +1,133 @@
 # Handoff — SPTinMatlab
 
-**Start at §00 (2026-12-04), then §0 (2026-12-03).** Where they disagree about git, §00 wins. Sections 1–11
-(2026-09-03, Tool 1 bleedthrough / interleaved acquisition; Tool 3 Compare + Engagement) and 12–19
-(2026-09-28 onward) still hold.
+**Start at §000 (2026-12-05), then §00 (2026-12-04), then §0 (2026-12-03).** Where they disagree about
+git, §00 wins. Sections 1–11 (2026-09-03, Tool 1 bleedthrough / interleaved acquisition; Tool 3
+Compare + Engagement) and 12–19 (2026-09-28 onward) still hold.
 
-**Sibling toolkit:** dual colour now lives in its own repo,
-`../dcSPT` → <https://github.com/obaralab/dcSPT> (public). It has its own `HANDOFF.md`; read that one
-before touching anything dual-colour. `dc_*` and `spt_*` are deliberately distinct so both toolkits
-can sit on one MATLAB path.
+**Sibling toolkit:** dual colour has its own repo, `../dcSPT` → <https://github.com/obaralab/dcSPT>
+(public), with its own `HANDOFF.md`. **As of 2026-12-05 the user wants dcSPT's pair analyses brought
+into this pipeline** (`docs/DUAL_COLOUR_PLAN.md` §7). `dc_*` and `spt_*` stay distinct so both
+toolkits can sit on one MATLAB path.
 
 ### If you are here about engagement or contact-site staleness, start at §14 and §15.
+
+---
+
+## 000. Two colours: stages A to E, and the dcSPT tool — 2026-12-05
+
+- **Where:** branch `dual-colour-stage-a`, cut from `main` at `e309d1d`, checked out in the worktree
+  `.claude/worktrees/dual-colour-stage-a`. It holds all five stages. **Committed on `main`** on
+  2026-12-05, as the one commit that adds this line, and **not pushed** to GitHub then. The
+  `dual-color-tracking` checkout the user runs the tools from does not have it yet.
+- **Stage A:** each colour keeps its own pages (`frameStride`, `frameOffset`), time origin (`t0`)
+  and movie. That runs from Tool 1 through Tool 2's filtered and curated files and the build
+  (`Tracks(k).timeBase`) to every player. `spt_time_base` (tool1_track/1_read_files) is the one rule.
+  - Also fixed on the way: Tool 2's batch filter on a one-track cell, and the player title for
+    `cell__key` names.
+  - Details in `CHANGES.md` ("Each colour's own pages and time origin").
+- **Stage B:** in `tool2_analyze/6_two_colour/`. The build gives each colour of a cell its distance
+  to the other (`dist.<other>`, `pairing.<other>`).
+  - Both colours are compared on one integer clock (`spt_pair_clock`).
+  - A cell is paired only when `<project>/channel_registration.json` records how its colours were
+    registered (`spt_channel_registration`; it reads RingTIRF's `<movie>_log.txt`).
+  - "Far" is `farUm` = 5 (finite, so it counts as not near). "Not imaged" is NaN (unmeasured).
+  - The build records `timeBase.unit`, plus `tFrame` for frame-times files. The app believes the
+    recorded unit over the Time unit dropdown. Tool 1's XML root gains `nFrames`.
+  - Rules in `docs/DUAL_COLOUR_PLAN.md` §7.1; summary in `CHANGES.md` ("Each colour's distance to
+    the other").
+- **Stage C:** dcSPT's seven pair analyses, now in `tool3_dcspt/1_pair_analyses/`, under `spt_*` names:
+  `spt_pair_steps`, `spt_pair_drift`, `spt_comotion`, `spt_comotion_null`, `spt_pair_kinetics`,
+  `spt_pair_hmm`, `spt_pair_events`.
+  - `spt_pair_spots` feeds them from a build. It makes the one table of both colours' spots that
+    dcSPT's `D.spots` is (unique `trackId`, `ch`, `tp`, registered `x`/`y`), plus `D.dt`.
+  - Not ported: `dc_track_ends` and `dc_spot_intensity` (they read pixels through dcSPT's data
+    model), and the viewers `dc_comotion_view` and `dc_pair_panel` (stage D). Without an ends table a
+    stopped track is censored with its cause "not checked"; `opts.ends` still takes one.
+  - Rules in `docs/DUAL_COLOUR_PLAN.md` §7.2; summary in `CHANGES.md` ("dcSPT's pair analyses").
+- **Stage D:** the UI.
+  - **Curate** (`track_viewer`) and the **QC and Sites players** (`spt_track_movie`, `R.partner`) draw
+    the cell's other colour in cyan: at this colour's frame for the same timepoint, registered into
+    this colour's coordinates (`spt_pair_overlay`, `spt_pair_partner`). With no registration it is
+    drawn as tracked and labelled so. The Dwell animation does not show it.
+  - The **Engagement** zone and the QC **"near"** filter offer the other colour (`spt_pair_keys`).
+  - A **Pairs tab** (`tool3_dcspt/app/spt_pairs_tab.m`, its own file like Compare) runs stage C on
+    one cell or all, and writes `analysis/pairs/`. Built in Tool 3; now in the dcSPT tool (below).
+  - Rules in `docs/DUAL_COLOUR_PLAN.md` §7.3; summary in `CHANGES.md` ("Two colours on screen").
+- **The dcSPT tool** (the user's decision, 2026-12-05): Tool 4 for two tracked colours, beside
+  contact sites. After Tool 3's build a project goes to `run_contactsites` or to `run_twocolour`.
+  - Its own window, `tool3_dcspt/app/spt_dcspt_app.m` (Experiment | Pairs | dcSPT files), not a
+    mode of `spt_analyze_app`, so it is outside that file's parse limit (below).
+  - The launcher is `run_twocolour`, not `run_dcspt`: dcSPT's own launcher is `run_dcspt.m`, and
+    with both toolkits on the path one would hide the other.
+  - It reads the project's active build and never writes it; its Build list reads another build in
+    this window only.
+  - `tool3_dcspt/1_pair_analyses/` holds `spt_pair_spots` and the seven analyses;
+    `tool3_dcspt/tests/` their four ported tests (`spt_run_tests('dcspt')`). What the build and the
+    players use stays in `tool2_analyze/6_two_colour/`. `spt_setup` adds the folder.
+  - Tool 3 is Experiment | Build / Analyse again; no mode of the analysis app shows Pairs.
+  - Rules in `docs/DUAL_COLOUR_PLAN.md` §7.4; summary in `CHANGES.md` ("The dcSPT tool").
+- **Stage E:** dcSPT projects, in the dcSPT tool (`tool3_dcspt/2_dcspt_files/`, and the tab
+  `tool3_dcspt/app/spt_dcspt_files_tab.m`).
+  - `spt_pair_cells` pairs dcSPT's `<cell>_c1` / `<cell>_c2` (one underscore, key at the end of
+    the name, from the file's own colour) as well as `<cell>__<key>`; `'split'` mode gives the cell
+    and separator. Curate's partner lookup uses it.
+  - `spt_dcspt_project('read')` says what a project holds. `('clock')` checks, per cell, that this
+    pipeline's page-derived timepoint is dcSPT's TIMEPOINT less one at every tracked localization.
+    The tab will not write while any cell disagrees.
+  - `spt_dcspt_trackstruct` writes dcSPT's `dc_trackstruct` layout (`isCh2`, colour 1 first,
+    shared timepoint, registered) to `analysis/dual/TrackStruct_dual.mat`. Without a registration
+    record a cell is left out unless "assume registered" is ticked.
+  - Checked on one real cell of the user's dcSPT project, copied to a scratch folder (nothing
+    written to the project): clock agreed at all 9,910 localizations, and all 256 tracks matched
+    dcSPT's own `dc_trackstruct` to rounding.
+  - Rules in `docs/DUAL_COLOUR_PLAN.md` §7.5; summary in `CHANGES.md` ("dcSPT projects open here").
+- **⚠ `spt_analyze_app.m` sits near MATLAB's parse limit.** MATLAB parses the file and all its
+  nested functions as one unit, and stage D's first version broke it ("The input was too complicated
+  or too big for MATLAB to parse", at an unrelated line). The limit counts NESTED FUNCTIONS, not
+  lines: about 327 fit, and each one moved out buys exactly one back. Local functions after the main
+  function's `end` do not count.
+  - After stage D the app had 322 and room for about 5 more.
+  - The **Engagement** tab then moved to `tool3_contactsites/app/spt_engage_tab.m` (13 nested
+    functions, about 590 lines; state of its own, a `ctx` struct of what it reads, as Compare and
+    Pairs). The app now has 309, and **18 more** fit (measured by adding dummy nested functions to
+    a copy until it stops parsing).
+  - The next tab to move, if more room is needed: Landscape (about 10 nested functions).
+- **Tests:** `tool2_analyze/tests/spt_two_colour_timebase_smoke.m` (A) and
+  `spt_two_colour_pairs_smoke.m` (B; its section 7 runs C from a build to events), both new. C adds
+  dcSPT's own tests, ported (now in `tool3_dcspt/tests`): `spt_comotion_smoke`,
+  `spt_pair_kinetics_smoke`, `spt_pair_hmm_smoke`, `spt_pair_events_smoke`. They give dcSPT's values; the parts that drive the unported viewers and
+  the ends check are left out and say so in their headers. D adds `spt_two_colour_ui_smoke`
+  (Curate, the player, the lists, and in section 7 the dcSPT window and its Pairs tab, driven
+  offscreen). `spt_split_smoke` checks the dcSPT window's tabs. E adds
+  `tool3_dcspt/tests/spt_dcspt_files_smoke` (it also compares with dcSPT's `dc_trackstruct` when
+  dcSPT is beside the repository or at `DCSPT_ROOT`).
+  - Full suite: 104 passed, 16 skipped, 0 failed before either stage on this Mac.
+  - After A: 105 passed, 16 skipped, 0 failed.
+  - After B: 106 passed, 16 skipped, 0 failed.
+  - After C: 110 passed, 16 skipped, 0 failed (the four ported tests are the new ones).
+  - After D: 110 passed, 16 skipped, 1 failed: `spt_split_smoke` pins each tool's tab list, and
+    Tool 3 now has Pairs. Its list was updated and it passes on its own, so 111 passed with the new
+    `spt_two_colour_ui_smoke`. The full suite was not rerun after that one-line test change.
+  - After the Engagement tab moved out (and the `spt_split_smoke` change above): 111 passed,
+    16 skipped, 0 failed, the full suite.
+  - After the dcSPT tool (Pairs moved out of Tool 3, four tests moved to `tool3_dcspt/tests`):
+    111 passed, 16 skipped, 0 failed, the full suite.
+  - After E (`spt_dcspt_files_smoke` new): 112 passed, 16 skipped, 0 failed, the full suite.
+  - `spt_build_parallel_smoke`'s field list now ends in `timeBase`, `pairing`.
+  - The A test's seconds check now loads a seconds build. A frame build keeps its frames whatever the
+    dropdown says.
+- **Not changed, on purpose:**
+  - Organelle MASK pages still follow Tool 1's frames-per-mask-page rule (`maskPageOf`,
+    `spt_frames_per_mask_page`), which is in colour frames already.
+  - The project-wide edited dt still replaces a colour's own; it now warns
+    (`TrackImporter_direct:editedDtColour`). A per-colour edit belongs with the UI (stage D).
+  - The partner colour is not added to `channels.json`. The Engagement and QC lists offer it
+    (stage D) from the build's `dist.<key>`.
+- **Real data:** stage E was checked on one cell of a dcSPT project (above). Stages A–D have not
+  been tried on real data: 261113 (RingTIRF red/far-red) has not been tracked in two colours. When
+  it is, each movie's `split_registered/<movie>_log.txt` gives its registration record.
+- **Next:** all five stages of `docs/DUAL_COLOUR_PLAN.md` §7 are built and committed. Only with the
+  user's go-ahead: push `main`, and track 261113 in two colours to try stages A–D on real data.
 
 ---
 

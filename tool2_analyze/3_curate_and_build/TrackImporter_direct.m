@@ -61,6 +61,10 @@ function Tracks = TrackImporter_direct(inputDir, varargin)
 %                  ~4 GB of memory per worker). The struct is the same either way, in file order.
 %                  setpref('SPTinMatlab','parallel',false) turns it off everywhere.
 %   'StatusFcn'  : @(msg), told when the workers are starting (about 20 s the first time).
+%   'Pairs'      : true (default). Where a project tracked two colours of one cell (<cell>__ch1,
+%                  <cell>__ch2), give each its distance to the other — Tracks(k).dist.<other> and
+%                  Tracks(k).pairing.<other> — when channel_registration.json says how the colours
+%                  were registered (spt_pair_build, spt_partner_distance). 'PairOpts' is passed on.
 %
 % OUTPUT  Tracks : 1 x nFiles struct with fields matching the legacy importer:
 %   file lengths matrix center rawSteps steps MSDdata MSD MSDstdev MSDerror
@@ -82,6 +86,8 @@ p.addParameter('ProgressFcn',[]);            % @(nDone,nFiles,name) called as ea
 p.addParameter('Calib', struct());           % project-level calibration used where a cell has none
 p.addParameter('Parallel', 'auto');          % 'auto' | true | false: cells on parallel workers (spt_par_map)
 p.addParameter('StatusFcn', []);             % @(msg) for "Starting 9 parallel workers…"
+p.addParameter('Pairs', true, @islogical);   % two colours of one cell: partner distances (spt_pair_build)
+p.addParameter('PairOpts', struct());        % for spt_partner_distance: tMatch, farUm, pool, ...
 p.parse(varargin{:});
 opt = p.Results;
 useFrame = strcmpi(opt.TimeUnit,'frame');
@@ -136,6 +142,16 @@ end
 for i = 1:nFiles
     [T, note] = res{i}{:};
     if ~isempty(note), warning('TrackImporter_direct:paddedSize', '%s', note); end
+    % A dt typed on the Experiment tab is one number for the whole project. For one colour of a
+    % two-colour project whose own interval differs (a strobed colour), it is the wrong number: say
+    % so, rather than scale that colour's D and dwell times silently.
+    if ~isempty(T) && isfield(T,'timeBase') && ~isempty(T.timeBase.channel) && strcmp(T.calib.src.dt_s, 'edited') ...
+            && T.frameInterval > 0 && T.frameInterval ~= 1 && abs(T.calib.dt_s - T.frameInterval) > 0.02 * T.frameInterval
+        warning('TrackImporter_direct:editedDtColour', ...
+            ['%s: the project''s edited frame interval (%.6g s) replaces this colour''s own (%.6g s, ' ...
+             'from its tracks file): this colour''s D comes out x%.3g and its dwell times x%.3g.'], ...
+            T.file, T.calib.dt_s, T.frameInterval, T.frameInterval / T.calib.dt_s, T.calib.dt_s / T.frameInterval);
+    end
     if isempty(T)
         if opt.Verbose, fprintf('   %s: no tracks, skipped\n', names{i}); end
         continue
@@ -144,6 +160,25 @@ for i = 1:nFiles
     if opt.Verbose
         fprintf('   %s: %d tracks, max length %d, frameInterval=%g\n', names{i}, numel(T.lengths), ...
             size(T.matrix, 1), T.frameInterval);
+    end
+end
+
+% ---- two colours of one cell: each one's distance to the other (spt_pair_build) ----
+% Only where a registration between the colours is recorded (channel_registration.json); a cell
+% without one gets no partner distance, and says why in Tracks(k).pairing.
+if opt.Pairs && numel(Tracks) >= 2 && exist('spt_pair_build', 'file') == 2
+    [Tracks, pinfo] = spt_pair_build(Tracks, inputDir, opt.PairOpts);
+    if ~isempty(pinfo.pairs)
+        if opt.Verbose, fprintf('   %s\n', pinfo.text); end
+        bad = pinfo.pairs(~[pinfo.pairs.ok]);
+        if ~isempty(pinfo.missingRegistration)
+            warning('TrackImporter_direct:noRegistration', '%s', pinfo.text);
+        end
+        for q = 1:numel(bad)
+            if ~contains(bad(q).why, 'no registration recorded')
+                warning('TrackImporter_direct:pairNotComputed', '%s', bad(q).why);
+            end
+        end
     end
 end
 
@@ -172,6 +207,14 @@ variant = ''; if ~isempty(vtok), variant = vtok{1}; end   % '' | '_filtered' | '
 [trkCols, frameInt, spotIDs, trackIDs] = parse_tracks_xml(xmlPath, useFrame);
 % trkCols is a cell array {1 x nTracks}, each an [k x 3] matrix of
 % [time, x, y] rows already sorted by frame.
+% Which colour this is, which pages of its stack its frames are, and when its first frame was
+% (spt_time_base): the XML root, else Tool 1's raw XML or settings file for older files. Without it
+% a build could not say that cellA__ch2's frame 0 is page 2 and t = one page interval.
+TB = default_time_base_();
+if exist('spt_time_base', 'file') == 2
+    try, TB = spt_time_base('resolve', xmlPath); catch, end
+end
+TB.dt_s = frameInt;
 n = numel(trkCols);
 if n == 0, return; end
 RealLengths = cellfun(@(c) size(c,1), trkCols);
@@ -278,9 +321,9 @@ rawVector(:,:,2) = diff(matrix(:,:,3), 1, 1);
 vector = bsxfun(@rdivide, rawVector, rawSteps(:,:,1));
 
 % ---- optional intensities + mito/ER distance + ALL detections from the spots CSV ----
-intens = []; allSpots = []; mitoDist = []; erDist = [];
+intens = []; allSpots = []; mitoDist = []; erDist = []; tFrame = [];
 if attachCSV
-    [intens, allSpots, mitoDist, erDist] = attach_intensities(inputDir, base, variant, trkCols, spotIDs, m, n, useFrame, frameInt);
+    [intens, allSpots, mitoDist, erDist, tFrame] = attach_intensities(inputDir, base, variant, trkCols, spotIDs, m, n, useFrame, frameInt, TB.t0_s);
     [geoStep, geoDim, tSec] = attach_geo_(inputDir, base, trkCols, spotIDs, m, n);
 end
 
@@ -350,6 +393,23 @@ T.frameInterval = frameInt; % seconds per frame from the XML root (1 if absent) 
 % project (or one comparison) hold acquisitions from DIFFERENT cameras and frame rates — the
 % downstream code reads T.*, never a single global.
 T.calib = cell_calib(xmlPath, calib, frameInt);
+% .channel (the colour's key, '' for a single colour), .t0_s, .frameStride, .frameOffset, .times,
+% .dt_s and .src (spt_time_base). Frame f of this cell is page frameOffset + 1 + f x frameStride
+% of its movie and happened at t0_s + f x dt_s; seconds-mode times in .matrix already include t0_s.
+% .unit says which of the two .matrix(:,:,1) holds, and .tFrame each frame's own time where they
+% came from a frame-times file, so a time in seconds always goes back to its frame exactly.
+TB.unit = 'frame'; if ~useFrame, TB.unit = 's'; end
+if strcmp(TB.times, 'file') && ~isempty(tFrame), TB.tFrame = tFrame; end
+T.timeBase = TB;
+% Two colours of one cell: each one's distance to the other, filled in after every cell is read
+% (spt_pair_build). Set on every element so the array stays concatenable.
+T.pairing = struct();
+end
+
+function TB = default_time_base_()
+% spt_time_base('default'), for when Tool 1's folder is not on the path.
+TB = struct('dt_s', NaN, 't0_s', 0, 'channel', '', 'frameStride', 1, 'frameOffset', 0, ...
+    'times', 'uniform', 'src', 'default', 'unit', '', 'tFrame', [], 'nFrames', NaN);
 end
 
 
@@ -402,7 +462,7 @@ end
 
 
 % =====================================================================
-function [intens, allSpots, mitoDist, erDist] = attach_intensities(inputDir, base, variant, trkCols, spotIDs, m, n, useFrame, frameInt)
+function [intens, allSpots, mitoDist, erDist, tFrame] = attach_intensities(inputDir, base, variant, trkCols, spotIDs, m, n, useFrame, frameInt, t0)
 % Attach MEAN/MAX/TOTAL intensity (and, when present, the signed mito distance
 % MITO_DIST_UM and ER distance ER_DIST_UM) from <base>_spots.csv (or _filtered)
 % to the tracked spots.
@@ -418,9 +478,12 @@ function [intens, allSpots, mitoDist, erDist] = attach_intensities(inputDir, bas
 %            [] when the CSV has no MITO_DIST_UM column (older exports / no mito);
 %   erDist   [m x n] signed µm to the nearest ER pixel per tracked spot (same sign
 %            convention), or [] when the CSV has no ER_DIST_UM column.
+%   tFrame   [] or the time Tool 1 wrote for each frame (T_s), frame f at tFrame(f+1), NaN where
+%            no detection showed the frame: how a time goes back to its frame when the frames came
+%            from a frame-times file and are unevenly spaced (spt_time_base).
 % The join is by SPOT_ID (exact) when both the XML and the CSV carry it; else it
 % falls back to a rounded (X_um,Y_um) position match.
-intens = []; allSpots = []; mitoDist = []; erDist = [];
+intens = []; allSpots = []; mitoDist = []; erDist = []; tFrame = [];
 % Pair the CSV with the XML variant actually being imported — <base>_spots<variant>.csv first, then
 % the other variants as a fallback. '_spots_curated.csv' (Tool 2's export) was not in the list at
 % all, so importing '*_tracks_curated.xml' silently paired it with Tool 1's '_spots_filtered.csv'.
@@ -439,6 +502,10 @@ for c = 1:numel(cand)
 end
 if isempty(csvPath), return; end
 S = readtable(csvPath, 'TextType','string');
+if all(ismember({'FRAME','T_s'}, S.Properties.VariableNames))
+    fr = double(S.FRAME); ts = double(S.T_s); okT = isfinite(fr) & isfinite(ts) & fr >= 0;
+    if any(okT), tFrame = accumarray(round(fr(okT)) + 1, ts(okT), [], @min, NaN); end
+end
 hasMD = ismember('MITO_DIST_UM', S.Properties.VariableNames);
 if hasMD, MD = double(S.MITO_DIST_UM); end                    % NaN where the cell blanked it
 hasED = ismember('ER_DIST_UM', S.Properties.VariableNames);
@@ -448,7 +515,16 @@ if hasED, ED = double(S.ER_DIST_UM); end                      % NaN where blank 
 % seconds when TimeUnit='seconds') so the QC 'other spots this frame' match is exact.
 if all(ismember({'FRAME','X_um','Y_um'}, S.Properties.VariableNames))
     frameVals = double(S.FRAME);
-    if ~useFrame, frameVals = frameVals * frameInt; end   % -> seconds, matching matrix(:,:,1)
+    % -> seconds, matching matrix(:,:,1), which holds the XML's T: the time Tool 1 wrote for each
+    % spot (T_s), which starts at the colour's origin t0. FRAME x dt left t0 out, so in seconds mode
+    % the "other spots this frame" match missed every spot of a colour that started one page late.
+    if ~useFrame
+        if ismember('T_s', S.Properties.VariableNames) && all(isfinite(double(S.T_s)))
+            frameVals = double(S.T_s);
+        else
+            frameVals = t0 + frameVals * frameInt;
+        end
+    end
     allSpots = struct('FRAME',frameVals,'X',double(S.X_um),'Y',double(S.Y_um));
     % Keyed only — the flat MITODIST/ERDIST pair was dropped in step 4. See cs_channel_fields.
     if hasMD, allSpots.DIST.mito = MD; end

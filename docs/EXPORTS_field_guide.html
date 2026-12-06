@@ -191,6 +191,9 @@ pre code { display: block; background: none; padding: 14px 16px; font-size: 13.2
     cs_engage_sites.csv         <span class="c">one row per site</span>
     cs_engage_tracks.csv        <span class="c">one row per track at a site</span>
     CS_trackedits.mat           <span class="c">tracks excluded from one site</span>
+    <span class="d">pairs/</span>&lt;cell&gt;_pairs.mat        <span class="c">two colours: the dcSPT tool's Pairs tab, its result for a cell</span>
+    <span class="d">pairs/</span>&lt;cell&gt;_pair_events.csv  <span class="c">one row per stretch two molecules spent together</span>
+    <span class="d">pairs/</span>pair_events_all.csv / pair_events_summary.txt   <span class="c">Run all: every cell, pooled</span>
     <span class="d">exports/</span>&lt;name&gt;/advisor_format/&lt;condition&gt;/   <span class="c">the handoff (§6)</span>
 </div>
 
@@ -374,11 +377,13 @@ trajectories themselves. A project may carry several named builds;
 <tr><td><code>rawVector</code>, <code>vector</code></td><td><span class="sz">[m-1×n×2]</span></td><td>step vectors, before and after drift handling</td></tr>
 <tr><td><code>intens</code></td><td><span class="sz">[m×n×3]</span></td><td>mean, max and total intensity per localization</td></tr>
 <tr><td><code>Dt</code></td><td><span class="sz">[m×n]</span></td><td>local diffusion coefficient, µm²/s, per localization</td></tr>
-<tr><td><code>dist</code></td><td><span class="sz">struct</span></td><td><code>.mito</code> and <code>.er</code>, each [m×n], signed µm</td></tr>
+<tr><td><code>dist</code></td><td><span class="sz">struct</span></td><td><code>.mito</code> and <code>.er</code>, each [m×n], signed µm. In a two-colour cell, also the distance to the other colour, keyed by that colour (<code>.ch2</code>), unsigned µm: see <code>pairing</code></td></tr>
 <tr><td><code>allSpots</code></td><td><span class="sz">struct</span></td><td><code>FRAME X Y DIST</code> — every detection, including unlinked ones</td></tr>
 <tr><td><code>trackIDs</code></td><td><span class="sz">[nTracks×1]</span></td><td>back-reference to <code>TRACK_ID</code> in the CSVs</td></tr>
 <tr><td><code>frameInterval</code></td><td><span class="sz">scalar</span></td><td>seconds per frame</td></tr>
 <tr><td><code>calib</code></td><td><span class="sz">struct</span></td><td><code>pixSizeUm fovUm dt_s precNm binNm src</code></td></tr>
+<tr><td><code>timeBase</code></td><td><span class="sz">struct</span></td><td><code>channel t0_s frameStride frameOffset times dt_s src unit tFrame nFrames</code>: which colour the cell is (<code>''</code> for one colour), and which movie page and time each frame is: frame f is page <code>frameOffset + 1 + f&times;frameStride</code>, at <code>t0_s + f&times;dt_s</code> (<code>spt_time_base</code>). <code>unit</code> says whether <code>matrix(:,:,1)</code> holds frames (<code>'frame'</code>) or seconds (<code>'s'</code>); <code>tFrame</code> is each frame's own time when the frames came from a frame-times file; <code>nFrames</code> is the colour's frame count where Tool 1 recorded it. Builds before 2026-12-05 lack it.</td></tr>
+<tr><td><code>pairing</code></td><td><span class="sz">struct</span></td><td>Two colours of one cell (<code>spt_pair_build</code>): one field per other colour, e.g. <code>pairing.ch2</code>. Its <code>.status</code> [nF &times; nT] is 0 for no localization, 1 for measured, 2 for far (the other colour was imaged with nothing within <code>farUm</code>) and 3 for not imaged at that timepoint. It also holds <code>.partnerCol</code>, <code>.partnerTrackId</code> and <code>.gapTp</code> per localization, <code>.cloudStatus</code> for <code>allSpots</code>, <code>.clock</code> (how the colours' frames line up), <code>.registration</code>, and <code>.text</code>, one paragraph that says it all. The distances themselves are in <code>dist.ch2</code> (and <code>allSpots.DIST.ch2</code>): the distance in &micro;m, <code>farUm</code> (5) when far, NaN when not imaged. <code>.ok</code> is false with a <code>.why</code> when they were not computed, for instance when no registration is recorded. Empty for a single colour.</td></tr>
 <tr><td><code>diffOpts</code></td><td><span class="sz">struct</span></td><td>how <code>Dt</code> was estimated: window, σ, estimator, method</td></tr>
 </tbody></table></div>
 

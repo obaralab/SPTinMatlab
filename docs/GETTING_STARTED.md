@@ -44,9 +44,11 @@ run_track                          % Tool 1 — detect and track
 run_curate                         % Tool 2 — review the tracks
 run_analysis                       % Tool 3 — build, MSD / D, quality checks, track export
 run_contactsites                   % Tool 4 — contact sites and dwell
+run_twocolour                      % Tool 4 for two tracked colours — dcSPT's pair analyses
 ```
 
-In order. Each tool reads what the previous one wrote.
+In order, except that the last two are alternatives after Tool 3: contact sites for one tracked
+colour, dcSPT for two. Each tool reads what the previous one wrote.
 
 ---
 
@@ -113,12 +115,13 @@ SPTinMatlab/
 ├── run_curate.m
 ├── run_analysis.m
 ├── run_contactsites.m
+├── run_twocolour.m
 ├── tool1_track/
 ├── tool2_analyze/
 └── docs/
 ```
 
-If those three `run_*.m` files are not at the top level, you have the wrong folder or an
+If those `run_*.m` files are not at the top level, you have the wrong folder or an
 extra layer of nesting — look for the level that has them.
 
 ---

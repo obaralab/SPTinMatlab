@@ -185,6 +185,201 @@ This is for one protein labelled with two dyes, each colour tracked on its own o
 - **Tools 2–4.** Each colour is a cell of its own, with its own movie and the cell's masks.
   `spt_movie_folder` and `spt_movie_path` are the one rule all four tools use to find a cell's movie.
 
+### Each colour's own pages and time origin, all the way to Tool 4 (2026-12-05)
+
+Tool 1 records, on each colour's tracks XML, which pages of the stack its frames are
+(`frameStride`, `frameOffset`) and when its first frame was (`t0`). The later files and tools
+dropped that. They now keep it, and **`spt_time_base`** is the one rule for reading it and for
+turning a frame into a page or a time into a frame.
+
+- **Filtered and curated files keep it.** `_tracks_filtered.xml` and `_tracks_curated.xml` (Tool 2,
+  open cell and batch) carry the same root attributes as Tool 1's XML.
+  - The filtered file's `frameInterval` is the raw file's. It used to be worked out as
+    `median(T/FRAME)`, which is too large once `t0` > 0.
+  - Each curated spot keeps the time Tool 1 wrote. Curation used to write `T = FRAME × dt`, which put
+    the colour on the even pages back at t = 0.
+- **The build records it.** `Tracks(k).timeBase` has `channel`, `t0_s`, `frameStride`,
+  `frameOffset`, `times`, `dt_s` and `src`. Builds made before this still load: the apps read the
+  cell's files in `tracks/` instead.
+  - In seconds mode `allSpots.FRAME` is on the same clock as the track matrix, so "other spots this
+    frame" finds the other spots of a colour that starts one page late.
+  - An edited project frame interval that replaces a colour's own (a strobed colour) now warns
+    (`TrackImporter_direct:editedDtColour`).
+- **Every player reads the colour's own page.** Tool 1's and Tools 3–4's players, Tool 2's viewer,
+  the Dwell backdrop and the spot-intensity trace read frame f from page `offset + 1 + f × stride`.
+  They used to read page f + 1, which is the other colour's page in an interleaved stack. The player
+  counts the colour's frames, not the stack's pages. In a seconds build the frame is
+  `round((t − t0)/dt)`, or, when the frames came from a frame-times file, the frame whose own time
+  it is (`timeBase.tFrame`). The build records which unit it used (`timeBase.unit`), and the apps
+  believe that over the Time unit dropdown.
+- **Colour 2 gets its own movie** in Tools 3–4. With `spt1/` + `spt2/`, the build's movie lookup
+  handed colour 2 the colour-1 movie: the track and site players, spot intensity and the QC panel
+  showed the wrong colour. With `Ch1/…_ch1.tif` + `Ch2/…_ch2.tif` they found no movie.
+
+Test: `tool2_analyze/tests/spt_two_colour_timebase_smoke.m`.
+
+### Each colour's distance to the other, on one clock, once registration is recorded (2026-12-05)
+
+The build now gives each colour of a two-colour cell its distance to the other colour, in the place
+every distance tool already reads. `cs_mito_engage`, `cs_track_occupancy`, `cs_zone_kinetics` and the
+Tool 4 dwell machinery take it with `key` set to the other colour (`'ch2'`), unchanged. The new
+functions are in `tool2_analyze/6_two_colour/`.
+
+- **One clock for both colours** (`spt_pair_clock`). Each colour's frames are put on the
+  acquisition timepoint, worked out from the pages Tool 1 records, as dcSPT does from slice labels.
+  Two colours are compared at the same integer timepoint, never at "close enough" seconds.
+  - An interleaved pair is *matched*: frame f of each is timepoint f, one page apart.
+  - Two stacks at one rate (RingTIRF's two halves) are *matched*, with no offset recorded.
+  - A colour on every 4th page beside one on every 2nd, or a 20 ms stack beside a 10 ms one, is
+    *subsampled*.
+  - Rates that are not a whole multiple of each other (10 ms against 15 ms) are refused, with the
+    reason.
+- **No registration, no distance** (`spt_channel_registration`). An uncorrected offset between two
+  colours is about the size of what is measured, so a cell gets partner distances only when
+  `<project>/channel_registration.json` says how its colours were registered. There is a project
+  default, and a record per cell wins for that cell. Each record keeps its residual for the figure
+  legend. There are four kinds:
+  - `upstream`: done before tracking. `'fromLog'` reads a RingTIRF `<movie>_log.txt` (the bead model,
+    its leave-one-out error and the refined shift).
+  - `translation`.
+  - `affine`: fitted from bead pairs with `'fit'`, with a leave-one-out error.
+  - `assumed`: an explicit "taken as registered", which every output then says.
+- **Three answers, kept apart** (`spt_partner_distance`). Per localization:
+  - the distance to the other colour's nearest localization at the same timepoint;
+  - `farUm` (5 µm) where the other colour was imaged with nothing that near. This is a finite value,
+    so it counts as "not near" everywhere;
+  - NaN where the other colour was not imaged at that timepoint (subsampled, or past the end of its
+    movie). This is unmeasured: every consumer already leaves NaN out of both numerator and
+    denominator.
+
+  `Tracks(k).pairing.<other>` keeps the rest:
+  - a status code per localization, the partner's track and TRACK_ID, and the timepoint gap used;
+  - the clock's relation, the registration and one paragraph that says it all.
+
+  `'nearest'` (an option) takes the other colour's frame up to `maxGapTp` timepoints away for a
+  subsampled colour, and records the gap.
+- **The build pairs the colours** (`spt_pair_build`). It does this at the end of every build:
+  `<cell>__ch1` with `<cell>__ch2`, both ways.
+  - A cell without a recorded registration gets no distance, a reason in `pairing`, and one
+    warning (`TrackImporter_direct:noRegistration`).
+  - `'Pairs', false` turns pairing off; `'PairOpts'` sets the options above.
+- **Exact frames on uneven times.** A seconds build of a movie whose frames came from a frame-times
+  file (RingTIRF movies skip the organelle frames) turned each time back into a frame with one
+  interval. That was off by a frame after each skipped slot, so it is replaced by the lookup above.
+  Tool 1's XML root also records the colour's frame count (`nFrames`), which tells "past the end of
+  its movie" apart from "nothing seen".
+
+Test: `tool2_analyze/tests/spt_two_colour_pairs_smoke.m`.
+
+### dcSPT's pair analyses, run on a build (2026-12-05)
+
+The pair analyses of dcSPT now run inside this pipeline, on the two colours of a built cell. They
+are in `tool3_dcspt/1_pair_analyses/` (the dcSPT tool, below), with dcSPT's method, numbers and
+tests, under names of their own so that both toolkits can be on one path.
+
+- **One table for both colours** (`spt_pair_spots`). `D = spt_pair_spots(Tracks, 'cellA',
+  projectDir)` puts the cell's two colours into the spot table the analyses take:
+  - one row per tracked localization, with a track id unique across the two colours;
+  - the acquisition timepoint from the clock above, so a subsampled colour keeps its gaps;
+  - coordinates registered by the project's record, and refused without one, unless
+    `assumeRegistered` is passed, which `D` then says;
+  - `D.dt`, the seconds per timepoint, for the kinetics and the HMM.
+- **The analyses**, each named for what it does:
+  - `spt_pair_steps` and `spt_pair_drift`: the steps of every track by timepoint, with the motion
+    the whole field shares taken out;
+  - `spt_comotion` and `spt_comotion_null`: whether nearby tracks move together, against the
+    far-field and time-shifted nulls;
+  - `spt_pair_kinetics`: how fast a colour-1 and a colour-2 molecule come together and part
+    (Schmitt trigger, Kaplan–Meier, censored ends);
+  - `spt_pair_hmm`: bound or free, frame by frame, from how a pair's separation moves;
+  - `spt_pair_events`: each pair's story in plain words, and the same pooled over cells.
+- **Not here:** dcSPT's `dc_track_ends` and `dc_spot_intensity`, which read pixels through its own
+  data model. Without them a track that stops is counted as censored, with why it stopped marked
+  "not checked". Its viewers (`dc_comotion_view`, `dc_pair_panel`) wait for the UI.
+
+Tests: `spt_comotion_smoke`, `spt_pair_kinetics_smoke`, `spt_pair_hmm_smoke` and
+`spt_pair_events_smoke` (dcSPT's, with the same values), and section 7 of
+`spt_two_colour_pairs_smoke` (from a build to events).
+
+### The dcSPT tool: Tool 4 for two tracked colours (2026-12-05)
+
+- **A new tool, `run_twocolour`.** After Tool 3's build, a project goes to Contact sites
+  (`run_contactsites`) for one tracked colour, or to dcSPT for two tracked colours of the same cells.
+  It has its own window with three tabs: Experiment, Pairs (below, moved from Tool 3) and dcSPT
+  files (next entry).
+- **Why `run_twocolour` and not `run_dcspt`:** dcSPT's own launcher is `run_dcspt.m`. With both
+  toolkits on the path, one would hide the other.
+- It reads the project's active build. Its Build list can read another build in this window
+  without changing the active one; ↻ reads it again after a rebuild.
+- **Its code** is in `tool3_dcspt/`: the pair analyses in `1_pair_analyses/`, the window and the
+  Pairs tab in `app/`, the tests in `tests/` (`spt_run_tests('dcspt')`). What the build and the
+  players of Tools 2–4 need stays in `tool2_analyze/6_two_colour/`.
+- **Tool 3 no longer has a Pairs tab.** It is Experiment | Build / Analyse again.
+
+Test: `spt_split_smoke` (the window's tabs) and section 7 of `spt_two_colour_ui_smoke` (the window
+on a project, driving the Pairs tab).
+
+### dcSPT projects open here, and dcSPT's two-colour TrackStruct is written (2026-12-05)
+
+- **A dcSPT project pairs.** dcSPT names a cell's colours `<cell>_c1` and `<cell>_c2`, with one
+  underscore. `spt_pair_cells` now reads that as well as `<cell>__<key>`, taking the key from each
+  file's own colour, so a cell called `A_2` stays `A_2`. Curate finds the other colour of a dcSPT
+  cell, as it does for `<cell>__<key>`.
+- **A "dcSPT files" tab** in the dcSPT tool:
+  - says what a dcSPT project holds: its cells, their colours, which are curated, whether a
+    registration is recorded (dcSPT does none) and the active build;
+  - checks, cell by cell, that this pipeline's timepoint for every tracked localization is dcSPT's
+    TIMEPOINT less one. Where it is not, the cell's pairs would be on the wrong frames, and the tab
+    says so and does not write;
+  - writes dcSPT's two-colour TrackStruct from the build: one element per cell, colour 1's tracks
+    first, `isCh2` marking colour 2's, on the shared timepoint, registered. It goes to
+    `analysis/dual/TrackStruct_dual.mat`. An "assume registered" box writes cells that have no
+    registration recorded, and the file says which.
+- **New functions** in `tool3_dcspt/2_dcspt_files/`: `spt_dcspt_project` (read, clock) and
+  `spt_dcspt_trackstruct` (the struct, and `'write'`).
+- **Checked against dcSPT itself.** On one real cell, all 256 tracks matched dcSPT's own
+  `dc_trackstruct` from the same files, and the clock agreed at all 9,910 tracked localizations.
+
+Test: `tool3_dcspt/tests/spt_dcspt_files_smoke.m`. It compares with dcSPT's `dc_trackstruct` when
+dcSPT is found beside the repository or at `DCSPT_ROOT`.
+
+### Two colours on screen: Curate, the players, the channel lists and a Pairs tab (2026-12-05)
+
+- **The other colour in Curate.** Opening one colour of a two-colour cell finds the other in the
+  same folder.
+  - An "Other: ch2" toggle draws its tracks on the overview in cyan.
+  - In the selected-track panel, its spots at the frame on screen are ringed, with short trails.
+  - The panel title says how many are there, or that the other colour was not imaged at this
+    timepoint.
+  - The spots are placed at this colour's frame for the same timepoint, and moved by the project's
+    registration record into this colour's coordinates. Without a record they are drawn as tracked,
+    and the label says "NOT registered".
+- **The other colour in the players.** The QC player (Tool 3) and the Sites player (Tool 4) draw it
+  as open circles, under a toggle named for it.
+- **In the channel lists.** The Engagement zone and the QC "near" filter offer the other colour
+  ("ch2"), next to the organelles. The distance is to its nearest spot at the same timepoint.
+- **A Pairs tab** (now in the dcSPT tool, above). It runs the pair analyses on one cell, or on all
+  of them, and shows:
+  - co-motion against separation, with its null;
+  - how long pairs stay together, against chance and the two-state model;
+  - every pair's events in a table; picking a row draws that pair's separation over time.
+
+  Export writes `analysis/pairs/`. Run all also pools the events over cells.
+- **New functions** in `tool2_analyze/6_two_colour/`:
+  - `spt_pair_overlay`: the other colour placed in this one's movie;
+  - `spt_pair_partner`: the same, from a build;
+  - `spt_pair_cells`: which elements are colours of one cell, the rule used everywhere;
+  - `spt_pair_keys`: the other colours a build carries a distance to.
+
+  `spt_channel_registration('inverse')` turns a record round.
+- **The analysis window had reached the size MATLAB can parse.** It now keeps the two-colour helpers
+  outside its nested functions. The limit counts nested functions (about 327), not lines.
+- **The Engagement tab is in its own file**, `tool3_contactsites/app/spt_engage_tab.m`, as Compare
+  is. It works as before. The analysis window has room for 18 more nested functions, up from 5
+  (`docs/DUAL_COLOUR_PLAN.md` §7.3).
+
+Test: `tool2_analyze/tests/spt_two_colour_ui_smoke.m`.
+
 ## New in Tools 2 and 3 (analysis)
 
 - **Parallel workers** (`spt_par_map`), with the Parallel Computing Toolbox. The answers are the
@@ -222,6 +417,10 @@ This is for one protein labelled with two dyes, each colour tracked on its own o
 - The run log describes the motion linker's settings, not LAP's, when the motion model is used.
 - The two-colour check's worker pool grows to fit the settings, instead of staying at the size of the
   first job.
+- Tool 2's batch filter failed on a cell with exactly one track ("All table variables must have the
+  same number of rows").
+- The track player's title no longer runs a two-colour cell's name (`cellA__ch2`) through TeX, which
+  warned and drew it wrong.
 
 ## Tests, examples and docs
 

@@ -90,12 +90,20 @@ try
     end
     fid_x = fopen(xmlOut,'w');
     fprintf(fid_x,'<?xml version="1.0" encoding="UTF-8"?>\n');
-    fprintf(fid_x,'<Tracks nTracks="%d" frameInterval="%.6f" spaceUnit="%s" timeUnit="%s">\n',...
-        numel(good_ids_b), fi_val, rootAttr.spaceUnit, rootAttr.timeUnit);
+    % The input's pages and time origin go on the curated root too, and each spot keeps the time
+    % Tool 1 wrote for it (T_s): FRAME x dt put a colour that started one page late back at t = 0.
+    TB = spt_time_base('resolve', xml_path); TB.dt_s = fi_val;
+    fprintf(fid_x,'<Tracks nTracks="%d" frameInterval="%.6f" spaceUnit="%s" timeUnit="%s"%s>\n',...
+        numel(good_ids_b), fi_val, rootAttr.spaceUnit, rootAttr.timeUnit, spt_time_base('attrs', TB));
     % Emitted from the (cut-aware) spot table, not from the input file: after a link cut the kept
     % ids include minted fragment ids that match no <Track> there, so copying tracks across would
     % drop every repaired track without a word. One sort, then contiguous blocks per track.
     kt = spots_t_b(ismember(spots_t_b.TRACK_ID, good_ids_b), {'TRACK_ID','SPOT_ID','FRAME','X_um','Y_um'});
+    kt.T = spt_time_base('time', TB, double(kt.FRAME));
+    if ismember('T_s', spots_t_b.Properties.VariableNames)
+        ts = double(spots_t_b.T_s(ismember(spots_t_b.TRACK_ID, good_ids_b)));
+        kt.T(isfinite(ts)) = ts(isfinite(ts));
+    end
     kt = sortrows(kt, {'TRACK_ID','FRAME'});
     [ut, ia] = unique(kt.TRACK_ID, 'stable'); ib = [ia(2:end)-1; height(kt)];
     pos = containers.Map('KeyType','double','ValueType','double');
@@ -105,7 +113,7 @@ try
         q = pos(good_ids_b(gi)); r = ia(q):ib(q);
         fprintf(fid_x,'  <Track TRACK_ID="%d" N_SPOTS="%d">\n', good_ids_b(gi), numel(r));
         fprintf(fid_x,'    <Spot SPOT_ID="%d" FRAME="%d" T="%.6f" X="%.6f" Y="%.6f" Z="0.0"/>\n',...
-            [kt.SPOT_ID(r), kt.FRAME(r), kt.FRAME(r)*fi_val, kt.X_um(r), kt.Y_um(r)].');
+            [kt.SPOT_ID(r), kt.FRAME(r), kt.T(r), kt.X_um(r), kt.Y_um(r)].');
         fprintf(fid_x,'  </Track>\n');
     end
     fprintf(fid_x,'</Tracks>\n'); fclose(fid_x);
@@ -168,7 +176,9 @@ A = struct('spaceUnit', '', 'timeUnit', '', 'nTracks', 0);
 try
     [trk, fi, spotIDs, trackIDs] = spt_read_tracks_xml(xmlPath, true);
     n = cellfun(@numel, spotIDs);
-    tids = repelem(trackIDs(:), n(:)); sids = vertcat(spotIDs{:});
+    % (:) because repelem of ONE id is a row: a cell with a single track then failed to make the
+    % TRACK_ID/SPOT_ID table ("All table variables must have the same number of rows").
+    tids = reshape(repelem(trackIDs(:), n(:)), [], 1); sids = vertcat(spotIDs{:});
     if isempty(sids), sids = zeros(0,1); tids = zeros(0,1); end
     A.nTracks = numel(trk);
     fid = fopen(xmlPath, 'r'); head = fread(fid, [1 8192], '*char'); fclose(fid);

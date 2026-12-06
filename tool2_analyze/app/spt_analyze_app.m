@@ -9,6 +9,8 @@ function fig = spt_analyze_app(mode)
 %     run_contactsites  spt_analyze_app('contactsites')  Experiment | Contact sites | Refine | Sites |
 %                                                        Dwell | Engagement | Compare | Landscape
 %   ('full' shows every tab in one window; 'analyze' is the old name of 'contactsites'.)
+%   Two tracked colours go from Tool 3 to the dcSPT tool instead (run_twocolour), a window of its own:
+%   tool3_dcspt/app/spt_dcspt_app.
 %   This file builds the windows, buttons and plots, and holds what the user has loaded. The
 %   calculations are functions in the numbered folders of tool2_analyze and tool3_contactsites, and
 %   you can call them without the app.
@@ -28,7 +30,7 @@ function fig = spt_analyze_app(mode)
 %   buildRefineTab       Tool 4, Refine: edit the outlines (cs_footprints_*)
 %   buildSitesTab        Tool 4, Sites: member tracks and site numbers (cs_window_mapper)
 %   buildDwellTab        Tool 4, Dwell: visits and dwell times (cs_window_dwell, cs_engage_*)
-%   buildEngageTab       Tool 4, Engagement: slowing at the organelle (cs_mito_engage, ...)
+%   spt_engage_tab       Tool 4, Engagement: in its own file, tool3_contactsites/app (cs_mito_engage)
 %   spt_compare_tab      Tool 4, Compare: in its own file, tool3_contactsites/app
 %   buildLandscapeTab    Tool 4, Landscape: diffusion maps (cs_tessellate)
 %   Each build...Tab creates its tab's controls. What a control DOES is in the function it names,
@@ -86,10 +88,6 @@ tg=[]; tImport=[]; tBuild=[]; tCS=[];                                 % tabs
 tRefine=[]; tSites=[]; tDwell=[]; tExpt=[]; tEngage=[]; tCompare=[]; tLand=[];   % downstream tabs
 landTS=[]; landAxA=[]; landAxB=[]; landList=[]; landLbl=[]; landSig=[]; landRows=[]; landCur=[]; landShowT=[]; landLocal=[]; landPer=[];
 siteAxCache = struct('uid',{},'maj',{},'min',{});
-% Engagement tab handles
-engExN=0; engDropC=0; bEngEx=[]; engOccT=[]; engEngF=[]; engDd=[]; engKey=[]; engD0=[]; engD1=[]; engN=[]; engSig=[]; engMin=[]; engTbl=[]; engLbl=[]; engAxEx=[]; engNEx=[];
-engExTracks=[];   % the CURATED cells the example selection was made on — see engageExampleSel
-engAxCell=[]; engAxScan=[]; engLast=[];
 ddTimeUnit=[]; lblBuild=[]; tblBuild=[]; txtBuild=[];                 % Build handles
 buildChanKeys = {};   % the channel columns tblBuild was BUILT with — onCalEdit derives its column
                       % index map from this, so adding a channel cannot silently shift calibration
@@ -100,6 +98,7 @@ lstVecTracks=[]; axVec=[]; ddVecColor=[]; eVecScale=[]; chkVecLines=[]; lblVec=[
 axTrkInt=[]; chkVecOrg=[]; orgCacheQC=[]; qcHiVec=[]; vecOrgM=[];   % per-track intensity, the organelle overlay and its cache
 spnSpotR=[]; spnRingIn=[]; spnRingOut=[]; chkMaskOth=[];  % the integrated intensity's disk and background ring
 intRd=[]; intCache=[];   % held movie readers (path -> spt_tiff_pages) and measured traces, for that plot
+tbCache=[];   % each cell's pages and time origin read from tracks/, for builds made before Tracks(k).timeBase (trackTB)
 detCache = struct('path',{},'stamp',{},'M',{});   % every detection of the last few cells, for the players' noise-reduced view (cellDets)
 vecSyncing=false;   % true while the LIST is driving the QC selection, so the sync does not come back
 vecCellIdx=[];      % which cell the lower half is showing — the dropdown it replaced was a second
@@ -133,6 +132,7 @@ chkRefNbr=[]; refDirty=false; refDrawing=false; eRefView=[]; refViewSite=0; refK
 eRefSigma=[]; refSigNm=cs_outline_sigma([]);   % Refine: the smoothing outlines are made (and shown) at, nm
 eRefBox=[]; refBoxUm=cs_neighbour_box([]);     % Refine: the neighbourhood box around a site, um   % Refine: other-site outlines toggle; unsaved edits (the export warns)
 cmpApi=[];                      % the Compare tab's own api (spt_compare_tab)
+tabApi=struct('engage',[]);    % the apis of the tabs in their own files (tabDo)
 ctCache=[]; ctCacheKey='';      % buildTracks with hand-rejected tracks BLANKED — see ctTracks
 btnCSexport=[]; btnRefExport=[];   % the Export button, on Contact sites and on Refine
 refErCache=struct('key',{},'erGrid',{});   % per-(cell,grid) ER support mask resampled to the density grid (radial-null area)
@@ -173,7 +173,8 @@ fig.UserData = struct('activeTs',@activeTsNow, 'tracks',@tracksNow, 'loadTracks'
     'dwMarkPlay',@dwellMarkPlayhead, 'dwLabel',@dwellLabelEngaged, ...
     'cmpSetCells',@cmpSetCellsHook, 'cmpCellList',@cmpCellListHook, 'cmpLoad',@cmpLoadHook, ...
     'exptCtl',@exptCtlNow, 'calibForBuild',@calibForBuild, 'loadTracksFile',@loadTracksFile, ...
-    'engExamples',@onEngageExamples, 'resolveOverlay',@resolveOverlay, 'maskPage',@maskPageOf, ...
+    'engExamples',@(varargin) tabDo('engage','examples',varargin{:}), 'resolveOverlay',@resolveOverlay, 'maskPage',@maskPageOf, ...
+    'matchedPaths',@matchedPathsHook, 'trackR',@trackR, 'trackPage',@trackPage, 'trackFrame',@trackFrame, ...   % two colours: movie and page per cell
     'refMoveCentre',@moveRefCentre, 'refState',@refStateNow, ...   % Refine: the move without the click
     'refSetSigma',@setRefSigma, 'refRegen',@onRefRegen, ...          % Refine: outline smoothing, regenerate (no dialog)
     'refSetBox',@setRefBox, 'runTessellation',@onTessellate, ...     % neighbourhood box; the diffusion map
@@ -267,7 +268,9 @@ if showAnalyze
     buildRefineTab(tRefine);
     buildSitesTab(tSites);
     buildDwellTab(tDwell);
-    buildEngageTab(tEngage);
+    tabApi.engage = spt_engage_tab(tEngage, struct('tracks',@tracksLive, 'projectDir',@projLive, ...
+        'anaDir',@ensureAnaDir, 'exptCtl',@exptCtlLive, 'keepCells',@engageKeepCells, ...
+        'resolveOverlay',@resolveOverlay, 'trackPx',@trackPx, 'log',@logBuild));   % tool3_contactsites/app
 end
 buildExperimentTab(tExpt);   % shared
 if showAnalyze
@@ -315,6 +318,7 @@ try, spt_ui_white(fig); catch, end
         matched = [];                                            % pair spt <-> er_seg <-> mito_seg for the overlay
         buildTracks = [];                                        % drop the previous project's tracks so the new one is reloaded
         ctCache = []; ctCacheKey = '';
+        tbCache = [];                                            % the pages and origins read from the old project's tracks/
         tsName = activeTsName(fullfile(d,'analysis'));            % ...and its ACTIVE BUILD NAME: carrying
         if ~isempty(eTsName) && isgraphics(eTsName)               % Day1_KO.mat into the next project would
             [~,stem] = fileparts(tsName); eTsName.Value = stem;   % open the wrong build, or none at all
@@ -718,6 +722,7 @@ try, spt_ui_white(fig); catch, end
                 ddQCcell.Value = 'All (pooled)';
                 try, drawQC('All (pooled)'); catch, end
             end
+            tabsRefresh();
             logBuild(sprintf('Active build -> %s  (%d cell(s))', want, numel(buildTracks)));
         else
             logBuild(sprintf('Could not load %s', want));
@@ -750,7 +755,7 @@ try, spt_ui_white(fig); catch, end
         f = activeTsPath();
         if isfile(f)
             try, L = load(f); if isfield(L,'Tracks') && ~isempty(L.Tracks), buildTracks = L.Tracks; ctCache = []; ctCacheKey = ''; ok = true; end, catch, end
-            if ok, try, vecFillCells(); catch, end, end
+            if ok, try, vecFillCells(); catch, end, tabsRefresh(); end
         end
     end
 
@@ -1258,9 +1263,11 @@ try, spt_ui_white(fig); catch, end
         end
         sp = ''; try, sp = matchedPaths(char(t.file)); catch, end
         if ~isempty(sp) && isfile(sp)
-            pxc = trackPx(ci); dt = trackDt(ci);
-            f0 = fr; if secsMode(), f0 = fr/dt; end
-            page = round(f0) + 1;                 % Tool 1 detected every page: frame f is page f+1
+            pxc = trackPx(ci);
+            % Frame f is page f+1 only for a cell tracked on every page; one colour of an interleaved
+            % stack is every stride-th page from its offset (trackPage), and in seconds mode its times
+            % start at its origin t0 (trackFrame).
+            page = trackPage(ci, trackFrame(ci, fr));
             M = spt_spot_intensity(intReader(sp), page, [X/pxc + 1, Y/pxc + 1], othersOf(ci), o);
             y = M.integrated;
             how = sprintf('integrated − ring %g–%g px median%s, spot r %g px', o.rIn, o.rOut, ...
@@ -1285,15 +1292,14 @@ try, spt_ui_white(fig); catch, end
         if isempty(intCache), intCache = containers.Map('KeyType','char','ValueType','any'); end
         key = sprintf('others|%d', ci);
         if isKey(intCache, key), P = intCache(key); return; end
-        t = buildTracks(ci); pxc = trackPx(ci); dt = trackDt(ci);
+        t = buildTracks(ci); pxc = trackPx(ci);
         F = []; X = []; Y = [];
         if isfield(t,'allSpots') && isstruct(t.allSpots) && isfield(t.allSpots,'FRAME') && ~isempty(t.allSpots.FRAME)
             F = double(t.allSpots.FRAME(:)); X = double(t.allSpots.X(:)); Y = double(t.allSpots.Y(:));
         elseif isfield(t,'matrix') && ~isempty(t.matrix)
             F = reshape(t.matrix(:,:,1),[],1); X = reshape(t.matrix(:,:,2),[],1); Y = reshape(t.matrix(:,:,3),[],1);
         end
-        if secsMode(), F = F/dt; end
-        P = [round(F) + 1, X/pxc + 1, Y/pxc + 1];
+        P = [trackPage(ci, trackFrame(ci, F)), X/pxc + 1, Y/pxc + 1];   % the page each was seen on
         P = P(all(isfinite(P), 2), :);
         intCache(key) = P;
     end
@@ -2883,7 +2889,6 @@ try, spt_ui_white(fig); catch, end
         [sp,er,mi] = matchedPaths(e.file);
         if isempty(sp) || ~isfile(sp), return; end
         pxc = trackPx(e.cellIndex);
-        dtc = trackDt(e.cellIndex); secs = secsMode();
         cx = e.center(1); cy = e.center(2);
         xAll=[]; yAll=[]; fAll=[]; idAll=[];
         for jj = 1:numel(e.tracks)
@@ -2891,7 +2896,7 @@ try, spt_ui_white(fig); catch, end
             fr = e.CSmatrix(:,jj,1); x = e.CSmatrix(:,jj,2)+cx; y = e.CSmatrix(:,jj,3)+cy;
             keep = isfinite(x) & isfinite(y) & isfinite(fr);
             if ~any(keep), continue; end
-            if secs, f0 = round(fr(keep)/max(dtc,eps)); else, f0 = round(fr(keep)); end
+            f0 = trackFrame(e.cellIndex, fr(keep));
             xAll = [xAll; x(keep)/pxc + 1]; yAll = [yAll; y(keep)/pxc + 1]; %#ok<AGROW>
             fAll = [fAll; f0(:)]; idAll = [idAll; e.tracks(jj)*ones(nnz(keep),1)]; %#ok<AGROW>
         end
@@ -2901,9 +2906,12 @@ try, spt_ui_white(fig); catch, end
             csPx = [(e.refboundary(:,1)+cx)/pxc + 1, (e.refboundary(:,2)+cy)/pxc + 1];
         end
         base = e.file;
+        TBs = trackTB(e.cellIndex);                    % the player reads frame f from its own page
         R = struct('base',base,'sptPath',sp,'erPath',er,'mitoPath',mi,'segEvery',maskK(), ...
                    'x',xAll,'y',yAll,'frame',fAll,'trackId',idAll,'csPolyPx',csPx, ...
+                   'frameStride',TBs.frameStride,'frameOffset',TBs.frameOffset, ...
                    'detFcn',@() cellDets(base, pxc));
+        R.partner = partnerPx(buildTracks, e.cellIndex, projectDir, pxc);   % the other colour, [] for one
     end
 
     function Dens = siteDensity(e)
@@ -3845,10 +3853,10 @@ try, spt_ui_white(fig); catch, end
             off = prctile(v, 0.5);
             D = cellDets(da.file, pxc);
             if isempty(D)                    % no spots file: this track's own points, so it at least shows
-                if secsMode(), f0 = round(da.fr/max(trackDt(da.cellIndex),eps)); else, f0 = round(da.fr); end
+                f0 = trackFrame(da.cellIndex, da.fr);
                 D = [f0(:), da.xa(:)/pxc + 1, da.ya(:)/pxc + 1];
             end
-            [pgs, o] = sort(D(:,1) + 1);
+            [pgs, o] = sort(trackPage(da.cellIndex, D(:,1)));   % by PAGE, as the backdrop is read
             dwellAnim.nrOff = off; dwellAnim.nrPg = pgs; dwellAnim.nrXY = D(o, 2:3);
             w = [];
             for p = unique(round(linspace(1, max(da.rawN, 1), min(20, max(da.rawN, 1)))))
@@ -4248,8 +4256,8 @@ try, spt_ui_white(fig); catch, end
         i = max(1,min(round(i),n)); dwellAnim.i = i;
         % movie backdrop: swap in the actual SPT frame at this track point, raw or noise-reduced
         if dwellOnMovie(da) && ~isempty(da.h.bg) && isgraphics(da.h.bg) && ~isempty(da.sptPath)
-            if secsMode(), pg = round(da.fr(i)/max(trackDt(da.cellIndex),eps)); else, pg = round(da.fr(i)); end
-            pg = min(max(pg+1,1), max(da.rawN,1));
+            pg = trackPage(da.cellIndex, trackFrame(da.cellIndex, da.fr(i)));   % this colour's page
+            pg = min(max(pg,1), max(da.rawN,1));
             try
                 im = dwellGray(imread(da.sptPath, pg));
                 nr = strcmp(da.backdrop, 'noise-reduced movie');
@@ -4297,7 +4305,7 @@ try, spt_ui_white(fig); catch, end
         % Cropped mask + its µm extent for ONE channel at this track point's movie frame — for a
         % FILLED overlay (like the players' tint) rather than an outline. Cached in da.orgCache (a
         % handle Map, shared with dwellAnim). Registration: seg µm/px = FOVUM/seg width; frame→seg
-        % page = frame+1 (0-based; seconds mode divides by dt first). No imfinfo here — walking all
+        % page = maskPageOf(frame+1) (0-based; seconds mode takes t0 off and divides by dt first). No imfinfo here — walking all
         % IFDs of the multi-thousand-frame seg stack was the toggle/scrub hang; an out-of-range page
         % just returns [] via the catch.
         %
@@ -4310,7 +4318,7 @@ try, spt_ui_white(fig); catch, end
         p = '';
         if isfield(da,'seg') && isstruct(da.seg) && isfield(da.seg, which), p = da.seg.(which); end
         if isempty(p) || ~isfile(p), return; end
-        if secsMode(), fIdx = round(frameVal/max(trackDt(da.cellIndex),eps)); else, fIdx = round(frameVal); end
+        fIdx = trackFrame(da.cellIndex, frameVal);   % seconds mode: minus this colour's origin t0
         segIdx = maskPageOf(fIdx + 1);      % 0-based frame -> 1-based frame -> its mask page
         keyv = sprintf('%s@%d', which, segIdx);
         if isKey(da.orgCache,keyv), m = da.orgCache(keyv); return; end
@@ -4422,6 +4430,17 @@ try, spt_ui_white(fig); catch, end
                    'siteTrackStats', @siteTrackStats);
     end
     function v = cswNow(), v = CSW; end
+
+    % ---- Tabs in their own files (spt_engage_tab; Compare below): what they read, the calls in --
+    function T = tracksLive(), T = []; if ensureTracksLoaded(), T = buildTracks; end, end
+    function v = projLive(), v = projectDir; end
+    function v = tabDo(name, what, varargin)   % '' returns that tab's api; otherwise api.(what)(...)
+        v = tabApi.(name); if isempty(what) || ~isstruct(v), return; end
+        v.(what)(varargin{:});
+    end
+    function tabsRefresh()   % a new build: the tabs that list its channels re-read it; never fatal
+        try, tabDo('engage','refreshKeys',buildTracks); catch, end
+    end
     function v = ddNow(), v = DD; end
     function v = exptCtlLive(), v = exptCtl; end
     function v = matchedLive(), v = matched; end
@@ -4457,272 +4476,9 @@ try, spt_ui_white(fig); catch, end
         exptCtl = spt_experiment_panel(parent, opts);
     end
 
-    % ================= Tab 8 · Engagement (diffusion contrast at the organelle) =================
-    % Per CELL, not per site: this asks whether molecules are slowed where they meet the organelle,
-    % which needs no contact-site mapping at all — only the per-localization distance the build
-    % already carries. That makes it usable on a plate of cells that were never picked or mapped.
-    function buildEngageTab(parent)
-        g = uigridlayout(parent,[3 1],'RowHeight',{34,26,'1x'},'Padding',[10 10 10 10],'RowSpacing',6);
-        r = uigridlayout(g,[1 18],'ColumnWidth',{36,120, 36,64, 56,48,48,36, 62,50, 52,48, 62,50, 78, 78, 42, 112}, ...
-            'Padding',[0 0 0 0],'ColumnSpacing',5);
-        uilabel(r,'Text','data','HorizontalAlignment','right');
-        engDd = uidropdown(r,'Items',{'current project','experiment (all folders)'},'Value','current project', ...
-            'Tooltip','This project''s active build, or every folder in the Experiment tab (each folder''s own build).');
-        uilabel(r,'Text','near','HorizontalAlignment','right');
-        engKey = uidropdown(r,'Items',{'mito','er'},'Value','mito', ...
-            'Tooltip','Which reference channel counts as the interface.');
-        uilabel(r,'Text','distance µm','HorizontalAlignment','right', ...
-            'Tooltip',['The engagement zone: a step counts as BOUND when it STARTS at a signed ' ...
-            'distance <= this. The distance is SIGNED — negative is INSIDE the organelle mask — so ' ...
-            'd = 0.1 means "inside, or within 100 nm outside", and everything inside is already ' ...
-            'included. Set a NEGATIVE d to require being at least that far inside. ' ...
-            'The two boxes are the ENDS of a scan and the third is how many values between them ' ...
-            '(6 over 0.01-0.3 gives 0.01, 0.068, 0.126, 0.184, 0.242, 0.3). Scan rather than fixing ' ...
-            'one value: the distance at which the contrast disappears is itself a result — roughly ' ...
-            'the depth of the engaged layer — and one number chosen up front hides it.']);
-        % NEGATIVE thresholds are allowed. The distance is SIGNED — negative is inside the mask —
-        % and the zone test is `dist <= d`, so a positive d already includes everything inside plus
-        % a shell of that width outside. A NEGATIVE d asks the stricter question: count only what is
-        % at least |d| INSIDE the organelle. The limits used to start at 0.01, which made that
-        % question unaskable and left the impression that inside-the-mask localizations were being
-        % missed. They never were.
-        engD0 = uispinner(r,'Limits',[-2 5],'Value',0.05,'Step',0.05,'ValueDisplayFormat','%.3g');
-        engD1 = uispinner(r,'Limits',[-2 5],'Value',0.30,'Step',0.05,'ValueDisplayFormat','%.3g');
-        engN  = uispinner(r,'Limits',[1 20],'Value',6,'Step',1,'Tooltip','How many distances to scan between those two.');
-        uilabel(r,'Text','precision nm','HorizontalAlignment','right', ...
-            'Tooltip','Localization precision, for the noise floor subtracted from every step.');
-        engSig = uispinner(r,'Limits',[0 500],'Value',30,'Step',5);
-        uilabel(r,'Text','min steps','HorizontalAlignment','right', ...
-            'Tooltip',['A cell needs this many steps in EACH class — bound AND free — before a D ' ...
-            'ratio is reported; below it the row shows a dash and says "too few steps (bound N, ' ...
-            'free M)". It guards the RATIO only: a D from 12 steps is not a measurement. The ' ...
-            'occupancy columns ignore it, because counting localizations needs no step statistics, ' ...
-            'so a sparse cell still gets an occupancy.']);
-        engMin = uispinner(r,'Limits',[5 5000],'Value',100,'Step',25);
-        uilabel(r,'Text','engaged ≥','HorizontalAlignment','right', ...
-            'Tooltip',['A TRACK counts as engaged when at least this fraction of its own ' ...
-                       'localizations lie inside the zone. 0.5 = "spends more than half its time ' ...
-                       'at the organelle". This sets the "eng %" column, which is the share of ' ...
-                       'MOLECULES engaged — not the share of time, and not weighted by track length.']);
-        engEngF = uispinner(r,'Limits',[0.05 1],'Value',0.5,'Step',0.05,'ValueDisplayFormat','%.2f');
-        uibutton(r,'Text','▶ Compute','FontWeight','bold','BackgroundColor',[0.18 0.45 0.70],'FontColor','w', ...
-            'ButtonPushedFcn',@(s,e) onEngageCompute());
-        uibutton(r,'Text','Export CSV','ButtonPushedFcn',@(s,e) onEngageExport(), ...
-            'Tooltip','One row per cell per distance, with the step counts — the file you would score compounds from.');
-        engNEx = uispinner(r,'Limits',[1 12],'Value',5,'Step',1, ...
-            'Tooltip','How many example tracks to DRAW per condition. The export writes all of them.');
-        bEngEx = uibutton(r,'Text','Examples → Tool 3','ButtonPushedFcn',@(s,e) onEngageExamples(), ...
-            'Tooltip',['Write a TrackStruct holding every track that touches the zone — the same ' ...
-                       'population D_bound is built from — and open it in Tool 2 with Load ' ...
-                       'TrackStruct… for the player, MSD, stepwise D(t), CSD and the per-track D ' ...
-                       'export, on exactly these tracks.']);
-        engLbl = uilabel(g,'Text','Needs a built TrackStruct with a mito/ER distance. Set the project, then Compute.', ...
-            'FontColor',[0.2 0.4 0.5],'WordWrap','on');
-        mn = uigridlayout(g,[1 2],'ColumnWidth',{'1.15x','0.85x'},'Padding',[0 0 0 0],'ColumnSpacing',8);
-        engTbl = uitable(mn,'ColumnName',{'cell','condition','d µm','D bound','D free','ratio', ...
-                                          'occ med','eng %','k_off /s','k_on /s','n bound','n free','note'}, ...
-            'ColumnWidth',{'1x',80,42,54,54,48,50,44,54,50,50,50,120});
-        rc = uigridlayout(mn,[3 1],'RowHeight',{'1x','1x','1.1x'},'Padding',[0 0 0 0],'RowSpacing',6);
-        engAxCell = uiaxes(rc); title(engAxCell,'D ratio per cell (at the chosen distance)');
-        engAxScan = uiaxes(rc); title(engAxScan,'D ratio vs engagement distance');
-        % The examples. A number on a plot is a claim about trajectories; this is the trajectories.
-        engAxEx = uiaxes(rc); title(engAxEx,'example tracks at the interface (Compute to fill)');
-        engAxCell.Layout.Row = 1; engAxScan.Layout.Row = 2; engAxEx.Layout.Row = 3;
-        spt_axes_policy([engAxCell engAxScan engAxEx]);
-    end
-
-    function onEngageCompute()
-        if ~ensureTracksLoaded()
-            engLbl.Text = 'No built TrackStruct for this project — build it in Tool 3 first.'; return;
-        end
-        % HAND-REJECTED TRACKS ARE DROPPED BEFORE THE RATIO IS COMPUTED. That is the whole point of
-        % curating: look at a track, decide it is not real, and have the number change. Re-read from
-        % disk each time so a rejection made in Tool 2 (a separate app on the same project) is
-        % honoured here without reopening.
-        try, trkEx = cs_track_exclusions('load', projectDir); catch, trkEx = []; end
-        T = cs_track_exclusions('apply', trkEx, buildTracks);
-        nEx = cs_track_exclusions('count', trkEx);
-        % ...then whole cells the Experiment tab excluded. Order matters only for the counts: track
-        % rejections inside an excluded cell are still counted as rejections, which is honest.
-        [keepC, nDropC] = engageKeepCells(T);
-        T = T(keepC);
-        if isempty(T)
-            engLbl.Text = sprintf(['Every cell is marked EXCLUDE on the Experiment tab (%d of %d), ' ...
-                'so there is nothing left to measure.'], nDropC, numel(buildTracks));
-            return
-        end
-        % The data dropdown offers 'experiment (all folders)' and this function has only ever
-        % measured the CURRENT project's build. A control that silently does nothing is worse than
-        % one that is absent, so it says which it used rather than letting the label imply the other.
-        engScopeNote = '';
-        if ~isempty(engDd) && isgraphics(engDd) && contains(string(engDd.Value),'experiment')
-            engScopeNote = '  ·  NOTE: measured THIS project''s build only — cross-folder pooling is not implemented here yet.';
-        end
-        dl = linspace(engD0.Value, engD1.Value, round(engN.Value));
-        o = struct('dUm',dl, 'key',engKey.Value, 'sigmaUm',engSig.Value/1000, 'minSteps',engMin.Value);
-        try
-            E = cs_mito_engage(T, o);
-        catch ME
-            engLbl.Text = ['Engagement failed: ' ME.message]; return;
-        end
-        engLast = E;
-        engExN = nEx; engDropC = nDropC;
-        if ~isempty(bEngEx) && isgraphics(bEngEx)
-            bEngEx.Text = 'Examples → Tool 2';
-            bEngEx.BackgroundColor = [0.96 0.96 0.96];
-            bEngEx.FontWeight = 'normal';
-        end
-
-        % PER-TRACK OCCUPANCY, at every distance in the scan. Cheap (it is a count), and per
-        % distance because the table is per cell x distance and occupancy varies with d exactly as
-        % the ratio does. Computed on the SAME curated T, so the two columns of a row describe the
-        % same set of molecules.
-        engOccT = struct('med',nan(size(E)), 'eng',nan(size(E)), 'n',zeros(size(E)), ...
-                         'kOff',nan(size(E)), 'kOn',nan(size(E)), ...
-                         'nEnd',zeros(size(E)), 'nCens',zeros(size(E)), ...
-                         'tB',zeros(size(E)), 'tF',zeros(size(E)), 'perTrack',{{}});
-        for q = 1:numel(dl)
-            [ptq, pcq] = cs_track_occupancy(T, struct('dUm',dl(q), 'key',engKey.Value, ...
-                'minLoc',5, 'engFrac',engEngF.Value));
-            % Kinetics at the same distance and on the same curated set, so every column of a table
-            % row describes one partition of one set of molecules.
-            kq = cs_zone_kinetics(T, struct('dUm',dl(q), 'key',engKey.Value, 'minLoc',5));
-            for k = 1:numel(pcq)
-                engOccT.med(k,q) = pcq(k).occMedian;
-                engOccT.eng(k,q) = pcq(k).engagedFrac;
-                engOccT.n(k,q)   = pcq(k).nScored;
-                engOccT.kOff(k,q)= kq(k).kOff;   engOccT.kOn(k,q)  = kq(k).kOn;
-                engOccT.nEnd(k,q)= kq(k).nEnd;   engOccT.nCens(k,q)= kq(k).nCensored;
-                engOccT.tB(k,q)  = kq(k).tBound; engOccT.tF(k,q)   = kq(k).tFree;
-            end
-            engOccT.perTrack{q} = ptq;
-        end
-        cond = engageConditions({E(:,1).file});
-        try
-            [selEx, ~, dEx] = engageExampleSel();
-            drawEngageExamples(selEx, dEx);
-        catch MEx
-            if isgraphics(engAxEx), cla(engAxEx); title(engAxEx, ['examples unavailable: ' MEx.message]); end
-        end
-
-        % Table: every cell at every distance, so a cell that only engages at one radius is visible
-        % rather than hidden behind a single chosen number.
-        D = cell(numel(E), 13); rr = 0;
-        for k = 1:size(E,1)
-            for q = 1:size(E,2)
-                rr = rr + 1; e = E(k,q);
-                D(rr,:) = {e.file, cond{k}, sprintf('%.3g',e.dUm), ...
-                    numOrDash(e.Dbound), numOrDash(e.Dfree), numOrDash(e.Dratio), ...
-                    numOrDash(engOccT.med(k,q)), pctOrDash(engOccT.eng(k,q)), ...
-                    kOrDash(engOccT.kOff(k,q), engOccT.nEnd(k,q)), numOrDash(engOccT.kOn(k,q)), ...
-                    sprintf('%d',e.nBound), sprintf('%d',e.nFree), tern(e.ok,'',e.why)};
-            end
-        end
-        engTbl.Data = D;
-
-        % per-cell ratio at the LAST distance in the scan that the cell could answer at
-        cla(engAxCell); hold(engAxCell,'on');
-        qMid = max(1, round(size(E,2)/2));
-        vals = arrayfun(@(e) e.Dratio, E(:,qMid));
-        okc  = arrayfun(@(e) e.ok, E(:,qMid));
-        [ug,~,gi] = unique(cond(:),'stable');
-        for j = 1:numel(ug)
-            v = vals(gi==j & okc); if isempty(v), continue; end
-            xj = j + 0.12*(rand(numel(v),1)-0.5)*2;
-            plot(engAxCell, xj, v, 'o','MarkerFaceColor',[0.45 0.55 0.75],'MarkerEdgeColor','none','MarkerSize',5);
-            plot(engAxCell, j, median(v), '_','Color',[0.85 0.25 0.2],'MarkerSize',26,'LineWidth',2);
-        end
-        yline(engAxCell, 1, ':', 'no contrast');   % the null: bound and free diffuse alike
-        hold(engAxCell,'off');
-        xlim(engAxCell,[0.5 numel(ug)+0.5]); xticks(engAxCell,1:numel(ug)); xticklabels(engAxCell,ug);
-        xtickangle(engAxCell, tern(numel(ug)>4,30,0));
-        ylabel(engAxCell,'D bound / D free');
-        title(engAxCell, sprintf('D ratio per cell at d = %.3g µm', E(1,qMid).dUm));
-
-        % the scan: one line per condition, median over its cells
-        cla(engAxScan); hold(engAxScan,'on'); leg = {};
-        for j = 1:numel(ug)
-            m = nan(1,size(E,2));
-            for q = 1:size(E,2)
-                v = arrayfun(@(e) e.Dratio, E(gi==j,q));
-                v = v(isfinite(v)); if ~isempty(v), m(q) = median(v); end
-            end
-            if all(isnan(m)), continue; end
-            plot(engAxScan, dl, m, '-o','LineWidth',1.4,'MarkerSize',4); leg{end+1} = ug{j}; %#ok<AGROW>
-        end
-        yline(engAxScan, 1, ':');
-        hold(engAxScan,'off'); xlabel(engAxScan,'engagement distance (µm)'); ylabel(engAxScan,'median D ratio');
-        if ~isempty(leg), legend(engAxScan, leg, 'Location','best'); end
-        title(engAxScan,'D ratio vs engagement distance');
-
-        nOK = sum(arrayfun(@(e) e.ok, E(:)));
-        % Name the curation on the status line. A ratio computed after rejecting tracks is a
-        % different measurement from one computed before, and the difference must not be invisible.
-        exTxt = '';
-        if engExN > 0
-            exTxt = sprintf('  ·  %d hand-rejected track(s) EXCLUDED (analysis/track_exclusions.csv)', engExN);
-        end
-        if engDropC > 0
-            exTxt = sprintf('%s  ·  %d cell(s) EXCLUDED on the Experiment tab', exTxt, engDropC);
-        end
-        engLbl.Text = sprintf(['%d cell(s) x %d distance(s) · %d answered · %s within %.3g–%.3g µm · ' ...
-            'precision %g nm · min %d steps per class. A ratio below 1 means slowed at the interface; ' ...
-            '1 means no contrast.%s%s'], size(E,1), size(E,2), nOK, engKey.Value, dl(1), dl(end), ...
-            engSig.Value, round(engMin.Value), exTxt, engScopeNote);
-    end
-
-    function closeIfOpen(fid)
-        try, if ~isempty(fid) && fid > 2 && ~isempty(fopen(fid)), fclose(fid); end, catch, end
-    end
-
-    function writeWideCsv(fp, colNames, cols)
-        % One column per group, ragged — the shape a Prism Column data table expects. Short columns
-        % are padded with EMPTY fields, not zeros or NaN: Prism reads an empty cell as "no value"
-        % and a 0 as a measurement of zero, which would drag every mean it computes.
-        n = max([0, cellfun(@numel, cols)]);
-        fid3 = fopen(fp,'w');
-        if fid3 < 0, return; end
-        hdr = cellfun(@(c) csvq(char(c)), colNames(:)', 'uni', 0);
-        fprintf(fid3,'%s\n', strjoin(hdr,','));
-        for r = 1:n
-            cells_ = cell(1,numel(cols));
-            for c = 1:numel(cols)
-                if r <= numel(cols{c}), cells_{c} = sprintf('%.6g', cols{c}(r)); else, cells_{c} = ''; end
-            end
-            fprintf(fid3,'%s\n', strjoin(cells_,','));
-        end
-        fclose(fid3);
-    end
-
-    function t = kOrDash(v, nEnd)
-        % A k_off of 0 is not a rate — it is "no episode was seen to end here", which happens when
-        % every episode is still running when its track stops. Showing 0 would read as "never
-        % unbinds", the opposite of "unmeasured", so it shows a dash and the export carries n_ended.
-        if ~(isscalar(v) && isfinite(v)) || nEnd < 1, t = '—'; else, t = sprintf('%.3g', v); end
-    end
-
-    function t = pctOrDash(v)
-        if isscalar(v) && isfinite(v), t = sprintf('%.0f%%', 100*v); else, t = '—'; end
-    end
-
-    function c = engageConditions(files)
-        % Condition per cell from the experiment manifest, matched on the cell FILE name. Falls back
-        % to the file itself, exactly as the Compare tab does in project mode — a label that is
-        % honest about being one cell rather than a group.
-        c = files(:)';
-        for i = 1:numel(c), if isempty(c{i}), c{i} = sprintf('cell %d', i); end, end
-        if isempty(exptCtl) || ~isstruct(exptCtl), return; end
-        try, cells = exptCtl.getCells(); catch, return; end
-        if isempty(cells), return; end
-        for i = 1:numel(c)
-            for k = 1:numel(cells)
-                if strcmp(char(cells(k).file), files{i}) && ~isempty(cells(k).condition)
-                    c{i} = char(cells(k).condition); break;
-                end
-            end
-        end
-    end
-
+    % ================= Tab 8 · Engagement: in its own file, tool3_contactsites/app/spt_engage_tab =====
+    % ---- The cells the Experiment tab excludes: the picker, the contact-site export and the
+    % Engagement tab (its ctx.keepCells) all drop them by this one rule.
     function T = pickerTracks()
         % The cells the picker offers. Excluded cells are dropped here rather than greyed out in its
         % dropdown: the picker also has "Detect all", which would otherwise pick sites in a cell the
@@ -4757,296 +4513,6 @@ try, spt_ui_white(fig); catch, end
             if ~isempty(h) && ~isempty(cells(h).exclude) && logical(cells(h).exclude)
                 keep(i) = false; nDrop = nDrop + 1;
             end
-        end
-    end
-
-    function [selE, TsubE, dEx] = engageExampleSel()
-        % The shared selection: every track with at least one step STARTING in the zone, at the
-        % scan's middle distance — the same distance the per-cell plot reports, so the pictures and
-        % the number describe the same thing.
-        selE = []; TsubE = []; dEx = NaN;
-        if ~ensureTracksLoaded() || isempty(buildTracks), return; end
-        dl = linspace(engD0.Value, engD1.Value, round(engN.Value));
-        dEx = dl(max(1, round(numel(dl)/2)));
-        % The SAME curated set the ratio was computed on — otherwise the gallery would show, and the
-        % export would hand to Tool 2, tracks the number no longer counts.
-        try, trkEx = cs_track_exclusions('load', projectDir); catch, trkEx = []; end
-        Tcur = cs_track_exclusions('apply', trkEx, buildTracks);
-        Tcur = Tcur(engageKeepCells(Tcur));      % the same cells the ratio was computed on
-        % KEEP IT. sel.cellIndex and sel.cols index THIS array: excluded cells shift every cell
-        % index, and a rejected track shifts every column after it. Reading the gallery out of
-        % buildTracks instead drew a different cell's tracks under this cell's name, and errored
-        % outright whenever the column ran past the end of whichever cell it landed on.
-        engExTracks = Tcur;
-        [selE, TsubE] = cs_engage_examples(Tcur, struct('dUm',dEx,'key',engKey.Value));
-    end
-
-    function T = exampleCell(s)
-        % The cell a selection row refers to, from the array the selection was made on. The file name
-        % is the check: an index that no longer means what it did shows up here rather than as a
-        % gallery of the wrong cell's tracks.
-        T = [];
-        if ~isempty(engExTracks) && s.cellIndex >= 1 && s.cellIndex <= numel(engExTracks)
-            cand = engExTracks(s.cellIndex);
-            if isempty(s.file) || strcmp(char(cand.file), char(s.file)), T = cand; return; end
-        end
-        src = engExTracks; if isempty(src), src = buildTracks; end
-        hit = find(strcmp({src.file}, char(s.file)), 1);      % fall back on the name itself
-        if ~isempty(hit), T = src(hit); end
-    end
-
-    function drawEngageExamples(selE, dEx)
-        % One ROW per condition, N tracks across. Each track is drawn on its own crop of the
-        % organelle mask, so "around the mitochondria" is literal rather than implied, and each
-        % localization is coloured by whether it is INSIDE the zone — the same test that decides
-        % which pool its step joins.
-        if isempty(engAxEx) || ~isgraphics(engAxEx), return; end
-        cla(engAxEx); engAxEx.Visible = 'on';
-        if isempty(selE)
-            title(engAxEx,'example tracks — nothing selected'); return;
-        end
-        nPer = 5; if ~isempty(engNEx) && isgraphics(engNEx), nPer = round(engNEx.Value); end
-        cond = engageConditions({selE.file});
-        [ug,~,gi] = unique(cond(:),'stable');
-
-        PAD = 0.55;                 % µm of margin around each track, so the mask context is visible
-        CELLW = 1.0;                % one grid cell of the gallery, in normalized units
-        hold(engAxEx,'on');
-        rng(7);                     % a fixed seed: the same examples every time you press Compute
-        nDrawn = 0;
-        for j = 1:numel(ug)
-            rows = find(gi == j);
-            % Flatten (cell, track) pairs for this condition, then take an unbiased sample of them.
-            pairs = [];
-            for r = rows(:)'
-                for c = selE(r).cols, pairs(end+1,:) = [r c]; end %#ok<AGROW>
-            end
-            if isempty(pairs), continue; end
-            take = pairs(randperm(size(pairs,1), min(nPer, size(pairs,1))), :);
-            for m = 1:size(take,1)
-                k = take(m,1); c = take(m,2);
-                T = exampleCell(selE(k));
-                if isempty(T) || c > size(T.matrix,2), continue; end
-                X = T.matrix(:,c,2); Y = T.matrix(:,c,3);
-                ok = isfinite(X) & isfinite(Y); X = X(ok); Y = Y(ok);
-                if numel(X) < 2, continue; end
-                [dv, have] = cs_channel_dist(T, engKey.Value, 'tracked');
-                inz = false(size(X));
-                if have && numel(dv) == numel(T.matrix(:,:,1))
-                    Dm = reshape(dv, size(T.matrix,1), size(T.matrix,2));
-                    dcol = Dm(:,c); inz = dcol(ok) <= dEx;
-                end
-                % place this track in the gallery grid, scaled so every panel is the same size
-                x0 = min(X)-PAD; x1 = max(X)+PAD; y0 = min(Y)-PAD; y1 = max(Y)+PAD;
-                sc = max(max(x1-x0, y1-y0), eps);
-                gx = (m-1)*CELLW*1.06; gy = -(j-1)*CELLW*1.06;
-                px = @(v) gx + (v - x0)/sc*CELLW;
-                py = @(v) gy + (y1 - v)/sc*CELLW;           % larger y LOWER in the tile, as in Fiji
-                drawMaskCrop(selE(k).file, [x0 x1 y0 y1], sc, gx, gy, CELLW);
-                plot(engAxEx, px(X), py(Y), '-','Color',[0.45 0.5 0.62],'LineWidth',0.7);
-                plot(engAxEx, px(X(~inz)), py(Y(~inz)), '.','Color',[0.55 0.6 0.7],'MarkerSize',6);
-                plot(engAxEx, px(X(inz)),  py(Y(inz)),  '.','Color',[0.85 0.2 0.55],'MarkerSize',8);
-                nDrawn = nDrawn + 1;
-            end
-            % Truncate from the LEFT: an unassigned cell falls back to its file name, and those
-            % differ in their last few characters, not their first.
-            lb = ug{j}; if numel(lb) > 20, lb = ['…' lb(end-18:end)]; end
-            text(engAxEx, -0.06, -(j-1)*CELLW*1.06 + CELLW/2, lb, ...
-                'HorizontalAlignment','right','FontSize',8.5,'FontWeight','bold','Interpreter','none');
-        end
-        hold(engAxEx,'off');
-        axis(engAxEx,'equal'); engAxEx.XTick = []; engAxEx.YTick = [];
-        engAxEx.XLim = [-1.6 max(nPer,1)*CELLW*1.06 + 0.1];
-        title(engAxEx, sprintf(['example tracks at d = %.3g µm — %d shown, magenta = inside the zone ' ...
-            '(grey mask = %s)'], dEx, nDrawn, engKey.Value), 'FontSize',8.5);
-    end
-
-    function drawMaskCrop(base, box, sc, gx, gy, CELLW)
-        % The organelle mask under one example, cropped to that track's box. Best-effort: a project
-        % whose segmentation cannot be resolved still gets the track and the colouring, which is
-        % where the classification actually lives.
-        try
-            ov = resolveOverlay(base);
-            p2 = ''; if isfield(ov,'seg') && isfield(ov.seg, engKey.Value), p2 = ov.seg.(engKey.Value); end
-            if isempty(p2) || ~isfile(p2), return; end
-            k = find(strcmp({buildTracks.file}, char(base)), 1);
-            if isempty(k), return; end
-            pxu = trackPx(k);
-            im = imread(p2, 1); if size(im,3)==3, im = rgb2gray(im); end
-            v = unique(im(:)); nz = v(v>0); fg = 1; if ~isempty(nz), fg = double(min(nz)); end
-            ch = spt_seg_labels('get', p2); if ~isempty(ch), fg = ch; end  % a chosen value wins
-            mask = (im == fg);
-            % Same convention as everywhere else: X_um = (0-based col) * pixUm.
-            c0 = max(1, floor(box(1)/pxu)+1); c1 = min(size(mask,2), ceil(box(2)/pxu)+1);
-            r0 = max(1, floor(box(3)/pxu)+1); r1 = min(size(mask,1), ceil(box(4)/pxu)+1);
-            if c1 <= c0 || r1 <= r0, return; end
-            sub = mask(r0:r1, c0:c1);
-            xa = gx + ([(c0-1) (c1-1)]*pxu - box(1))/sc*CELLW;
-            ya = gy + (box(4) - [(r0-1) (r1-1)]*pxu)/sc*CELLW;   % first row at the TOP of the tile, as in Fiji
-            rgbm = cat(3, 0.72*ones(size(sub)), 0.74*ones(size(sub)), 0.80*ones(size(sub)));
-            image(engAxEx,'XData',xa,'YData',ya,'CData',rgbm,'AlphaData',double(sub)*0.75,'HitTest','off');
-        catch
-        end
-    end
-
-    function onEngageExamples(preset)
-        % preset: write straight to this path and skip the Save dialog. The button passes nothing —
-        % it asks. Callers that already know the file (the smokes) pass one, because a modal dialog
-        % cannot be answered headlessly and the export would otherwise be untestable.
-        if nargin < 1, preset = ''; end
-        [selE, TsubE, dEx] = engageExampleSel();
-        if isempty(selE), engLbl.Text = 'Build or load a TrackStruct first.'; return; end
-        nTr = sum(arrayfun(@(x) numel(x.cols), selE));
-        if nTr == 0
-            engLbl.Text = sprintf('No track has a step starting within %.3g µm of %s — nothing to export.', ...
-                dEx, engKey.Value);
-            return
-        end
-        dst = fullfile(projectDir,'analysis'); if ~isfolder(dst), mkdir(dst); end
-        % ASK where it goes. The name encodes the channel and the distance, which is what
-        % distinguishes one export from the next, but a run is often better named for what it IS
-        % ("baseline_only", "after_density_cut") and the tool cannot guess that.
-        f = char(preset);
-        if isempty(f)
-            deflt = cs_ana_path(dst,'examples', sprintf('examples_%s_%.0fnm.mat', engKey.Value, dEx*1000));
-            [fn, fp] = uiputfile({'*.mat','TrackStruct (*.mat)'}, 'Save the example tracks as', deflt);
-            if isequal(fn,0)
-                engLbl.Text = 'Export cancelled — nothing was written.'; return
-            end
-            f = fullfile(fp, fn);
-            % The subset guard is name-based, so a file saved under a name that does not start with
-            % examples_ could later be picked up as a BUILD and quietly analysed as one. Say so
-            % rather than silently renaming what the user typed.
-            [~, stemChk] = fileparts(f);
-            if ~startsWith(stemChk,'examples_')
-                uialert(ancestor(engLbl,'figure'), ...
-                    sprintf(['"%s" does not start with "examples_". Subsets are recognised by that ' ...
-                             'prefix and kept out of the Build selector; under this name the file ' ...
-                             'can be made the active build, and every downstream stage would then ' ...
-                             'measure a pre-selected subset.'], stemChk), ...
-                    'Saved, but not recognised as a subset', 'Icon','warning');
-            end
-        end
-        Tracks = TsubE; %#ok<NASGU>
-        % The folder may not exist: uiputfile guarantees one, a preset path does not, and cs_ana_path
-        % only creates the folder when IT builds the name.
-        pdir = fileparts(f); if ~isempty(pdir) && ~isfolder(pdir), try, mkdir(pdir); catch, end, end
-        try, save(f, 'Tracks', '-v7.3');
-        catch ME, engLbl.Text = ['Could not write the examples: ' ME.message]; return; end
-        nC = sum(arrayfun(@(x) ~isempty(x.cols), selE));
-        [~, fb, fe] = fileparts(f);
-        engLbl.Text = sprintf(['Wrote %d track(s) from %d cell(s) touching %s within %.3g µm -> %s   ' ...
-            '·  In TOOL 2, hit "Load TrackStruct…" and pick %s%s for the interactive player over the ' ...
-            'raw movie with the ER/mito overlay, plus MSD, stepwise D(t), CSD and the per-track D ' ...
-            'export — on exactly these tracks. It is deliberately NOT offered in the Build selector: ' ...
-            'it is a subset, not a build.'], nTr, nC, engKey.Value, dEx, f, fb, fe);
-        logBuild(sprintf('Engagement examples: %d track(s), %d cell(s) -> %s', nTr, nC, f));
-        % The button itself says it worked. The status line is a paragraph of text above the table
-        % and a person who just clicked a button is looking at the button. Reset on the next
-        % Compute, which is the natural boundary — no timer to outlive the figure.
-        if ~isempty(bEngEx) && isgraphics(bEngEx)
-            bEngEx.Text = '✓ Examples written';
-            bEngEx.BackgroundColor = [0.83 0.93 0.83];
-            bEngEx.FontWeight = 'bold';
-        end
-    end
-
-    function onEngageExport()
-        if isempty(engLast), engLbl.Text = 'Nothing to export — Compute first.'; return; end
-        anaDir = ensureAnaDir(); if isempty(anaDir), return; end
-        fn = cs_ana_path(anaDir,'export', sprintf('cs_engagement_%s.csv', regexprep(engKey.Value,'\W','_')));
-        try
-            fid = fopen(fn,'w');
-            % Guarded: the per-cell file is closed explicitly below (before the per-track file is
-            % written), so an unconditional fclose in the cleanup would close it twice.
-            c = onCleanup(@() closeIfOpen(fid)); %#ok<NASGU>
-            fprintf(fid,['cell,condition,d_um,D_bound,D_free,D_ratio,n_bound,n_free,n_crossing,' ...
-                         'occupancy_pooled,occ_median_per_track,engaged_frac,n_tracks_scored,' ...
-                         'k_off_per_s,k_on_per_s,n_ended,n_censored,t_bound_s,t_free_s,ok,note\n']);
-            cond = engageConditions({engLast(:,1).file});
-            for k = 1:size(engLast,1)
-                for q = 1:size(engLast,2)
-                    e = engLast(k,q);
-                    om = NaN; ef = NaN; ns = 0; kf = NaN; kn = NaN; ne = 0; nc = 0; tb = 0; tf = 0;
-                    if ~isempty(engOccT) && k <= size(engOccT.med,1) && q <= size(engOccT.med,2)
-                        om = engOccT.med(k,q);  ef = engOccT.eng(k,q);  ns = engOccT.n(k,q);
-                        kf = engOccT.kOff(k,q); kn = engOccT.kOn(k,q);
-                        ne = engOccT.nEnd(k,q); nc = engOccT.nCens(k,q);
-                        tb = engOccT.tB(k,q);   tf = engOccT.tF(k,q);
-                    end
-                    % n_ended and n_censored travel with the rates on purpose: a k_off from three
-                    % completed episodes is not a rate, and a cell where most episodes are censored
-                    % is saying its tracks are too short for the binding it contains.
-                    fprintf(fid,'%s,%s,%.4g,%.6g,%.6g,%.6g,%d,%d,%d,%.4g,%.4g,%.4g,%d,%.6g,%.6g,%d,%d,%.6g,%.6g,%d,%s\n', ...
-                        csvq(e.file), csvq(cond{k}), e.dUm, e.Dbound, e.Dfree, e.Dratio, ...
-                        e.nBound, e.nFree, e.nStraddle, e.occupancy, om, ef, ns, ...
-                        kf, kn, ne, nc, tb, tf, e.ok, csvq(e.why));
-                end
-            end
-            fclose(fid); fid = -1;
-
-            % PER-TRACK file as well. The per-cell rows are summaries; this is the distribution they
-            % summarise — one row per molecule — which is what a Prism column plot needs and what
-            % shows whether a cell is bimodal rather than merely intermediate.
-            fn2 = strrep(fn,'.csv','_pertrack.csv');
-            fid2 = fopen(fn2,'w');
-            fprintf(fid2,'cell,condition,d_um,track_col,n_loc,n_inside,occupancy,engaged\n');
-            for q = 1:numel(engOccT.perTrack)
-                ptq = engOccT.perTrack{q};
-                dq = engLast(1,q).dUm;
-                for i = 1:numel(ptq)
-                    ci = ptq(i).cellIndex;
-                    cn = ''; if ci >= 1 && ci <= numel(cond), cn = cond{ci}; end
-                    fprintf(fid2,'%s,%s,%.4g,%d,%d,%d,%.6g,%d\n', csvq(ptq(i).file), csvq(cn), ...
-                        dq, ptq(i).srcCol, ptq(i).nLoc, ptq(i).nIn, ptq(i).occ, ptq(i).engaged);
-                end
-            end
-            fclose(fid2);
-
-            % POOLED BY CONDITION, wide — a Prism Column table per quantity. Prism wants one column
-            % per group and one value per row, ragged, which is a different shape from the tidy
-            % per-cell file above; one file per quantity rather than one wide file with blocks is
-            % what lets each be pasted straight into its own graph.
-            qMidX = max(1, round(size(engLast,2)/2));
-            dPool = engLast(1,qMidX).dUm;
-            tagP  = sprintf('%.0fnm', dPool*1000);
-            perCellQ = { 'D_ratio',      arrayfun(@(e) e.Dratio, engLast(:,qMidX)) ; ...
-                         'occ_median',   engOccT.med(:,qMidX) ; ...
-                         'engaged_frac', engOccT.eng(:,qMidX) ; ...
-                         'k_off_per_s',  engOccT.kOff(:,qMidX) ; ...
-                         'k_on_per_s',   engOccT.kOn(:,qMidX) };
-            [ugP,~,giP] = unique(cond(:),'stable');
-            written = {};
-            for qi = 1:size(perCellQ,1)
-                v = perCellQ{qi,2};
-                cols = cell(1,numel(ugP));
-                for j = 1:numel(ugP)
-                    x = v(giP==j); cols{j} = x(isfinite(x));
-                end
-                fp = strrep(fn,'.csv', sprintf('_pooled_%s_%s.csv', tagP, perCellQ{qi,1}));
-                writeWideCsv(fp, ugP, cols); written{end+1} = perCellQ{qi,1}; %#ok<AGROW>
-            end
-            % ...and the per-TRACK occupancy, the distribution the per-cell medians summarise
-            ptP = engOccT.perTrack{qMidX};
-            if ~isempty(ptP)
-                cols = cell(1,numel(ugP));
-                for j = 1:numel(ugP)
-                    keepJ = false(1,numel(ptP));
-                    for ii = 1:numel(ptP)
-                        ci = ptP(ii).cellIndex;
-                        keepJ(ii) = ci >= 1 && ci <= numel(giP) && giP(ci) == j;
-                    end
-                    cols{j} = arrayfun(@(x) x.occ, ptP(keepJ));
-                end
-                fp = strrep(fn,'.csv', sprintf('_pooled_%s_track_occupancy.csv', tagP));
-                writeWideCsv(fp, ugP, cols); written{end+1} = 'track_occupancy';
-            end
-
-            engLbl.Text = sprintf(['Exported %s  +  %s (one row per molecule)  +  %d pooled ' ...
-                'Prism tables at d = %.3g µm (%s), one column per condition.'], ...
-                fn, fn2, numel(written), dPool, strjoin(written,', '));
-        catch ME
-            engLbl.Text = ['Export failed: ' ME.message];
         end
     end
 
@@ -5358,6 +4824,7 @@ try, spt_ui_white(fig); catch, end
         ddQCcell.Items = [{'All (pooled)'}, cellfun(@char, {Tracks.file}, 'uni', 0)];
         ddQCcell.Value = 'All (pooled)';
         drawQC('All (pooled)');
+        tabsRefresh();
         chanTxt = '';   % '· mito=yes er=no', one term per declared channel
         for kC = 1:nCh, chanTxt = sprintf('%s %s=%s', chanTxt, buildChanKeys{kC}, tern(anyCh(kC),'yes','no')); end
         logBuild(sprintf('Built %d cell(s), %d tracks -> %s  [%s tracks,%s]', ...
@@ -5471,13 +4938,17 @@ try, spt_ui_white(fig); catch, end
             if ~isempty(trkEx)
                 km = cs_track_exclusions('mask', trkEx, T); keepK = km{1};
             end
+            % The cell's other colour(s), for a two-colour build: each localization's distance to the
+            % nearest spot of that colour at the same timepoint (dist.<key>, spt_pair_build).
+            pk = spt_pair_keys(T); pdRaw = cell(1, numel(pk));
+            for q = 1:numel(pk), [~, pdRaw{q}] = cs_channel_has(T, pk{q}); end
             for c = 1:size(M,2)
                 X = M(:,c,2); Y = M(:,c,3); F = M(:,c,1); ok = isfinite(X) & isfinite(Y);
                 if nnz(ok) < 2, continue; end
                 rr = spt_fit_msd(colOr(msdT,c), dtk, fitSpec());        % per-track D at the current fit mode/window
                 s = struct('cellIdx',k,'col',c,'base',char(T.file),'rejected',~keepK(c), ...
                     'X',X(ok),'Y',Y(ok),'F',F(ok),'len',nnz(ok), ...
-                    'MSD', colOr(msdT,c), 'ER', finiteCol(erT,c), 'MI', finiteCol(miT,c), 'D', rr.D, 'sigLoc', rr.sigLocUm, 'fracUsed', rr.fracUsed, ...
+                    'MSD', colOr(msdT,c), 'ER', finiteCol(erT,c), 'MI', finiteCol(miT,c), 'PD', pdOfCol(pk, pdRaw, c), 'D', rr.D, 'sigLoc', rr.sigLocUm, 'fracUsed', rr.fracUsed, ...
                     'dt', dtk, ...                                       % stepwise (per-localization) diffusion, aligned to X/Y/F:
                     'Dt',   maskCol(fieldOr(T,'Dt'),          c, ok), ...
                     'CSD',  trimCol(fieldOr(T,'CSD'), c, nnz(ok)-1));    % path length through each step (µm)
@@ -5485,6 +4956,7 @@ try, spt_ui_white(fig); catch, end
             end
         end
     end
+
 
     function onQcRowPick(e)
         % Clicking a row of the cell table selects that cell for QC. The dropdown above stays and
@@ -5784,8 +5256,8 @@ try, spt_ui_white(fig); catch, end
         R = [];
         [sp,er,mi] = matchedPaths(s.base);
         if isempty(sp) || ~isfile(sp), return; end
-        dt = trackDt(s.cellIdx); pxc = trackPx(s.cellIdx);
-        if secsMode(), fr = round(s.F/dt); else, fr = round(s.F); end
+        pxc = trackPx(s.cellIdx);
+        fr = trackFrame(s.cellIdx, s.F);
         tid = s.col;                                   % name it as the build does, not by column
         if s.cellIdx >= 1 && s.cellIdx <= numel(buildTracks)
             idsT = trackIdsOf(buildTracks(s.cellIdx));
@@ -5794,7 +5266,11 @@ try, spt_ui_white(fig); catch, end
         R = struct('base',s.base,'sptPath',sp,'erPath',er,'mitoPath',mi,'segEvery',maskK(), ...
             'x', s.X/pxc + 1, 'y', s.Y/pxc + 1, 'frame', fr(:), 'trackId', zeros(numel(s.X),1), ...
             'trackLabel', sprintf('track %d', tid), 'detFcn', @() cellDets(s.base, pxc));
+        TBs = trackTB(s.cellIdx);                      % the player reads frame f from its own page
+        R.frameStride = TBs.frameStride; R.frameOffset = TBs.frameOffset;
+        R.partner = partnerPx(buildTracks, s.cellIdx, projectDir, pxc);     % the other colour, [] for one
     end
+
 
     function D = cellDets(base, pxc)
         % EVERY detection of a cell as [frame(0-based) x y], x/y in 1-based raw-movie pixels, for the
@@ -6416,6 +5892,7 @@ try, spt_ui_white(fig); catch, end
         % keeps any track that ever came that near — visitors included. On a crowded cell a closest
         % rule selects nearly everything, which is why median is offered first and stays the default.
         items = {'any distance'}; data = {''};
+        [items, data] = pairDistItems(qcTracks, items, data);   % the cell's other colour first
         if ~isempty(MI) && any(isfinite(MI))
             items{end+1} = 'mito ≤ (median)';  data{end+1} = 'mito|med';
             items{end+1} = 'mito ≤ (closest)'; data{end+1} = 'mito|min';
@@ -6453,7 +5930,9 @@ try, spt_ui_white(fig); catch, end
         switch key
             case 'mito', v = fieldOr(x,'MI');
             case 'er',   v = fieldOr(x,'ER');
-            otherwise,   v = [];
+            otherwise                                   % the cell's other colour (two-colour build)
+                v = [];
+                if isfield(x,'PD') && isstruct(x.PD) && isfield(x.PD, key), v = x.PD.(key); end
         end
         v = v(isfinite(v));
     end
@@ -6812,14 +6291,70 @@ try, spt_ui_white(fig); catch, end
         % share one stack when they are interleaved — so the token comes off before the compare.
         % Without this, every overlay, per-cell pixel size and player goes quietly missing for the
         % second colour.
+        %
+        % The MOVIE, though, is the colour's own whenever each colour has its own file (spt1/ +
+        % spt2/, or Ch1/cellA_ch1.tif + Ch2/cellA_ch2.tif): `matched` lists colour 1's movies only,
+        % so taking the token off and comparing gave colour 2 the colour-1 movie in the first layout
+        % and nothing in the second. spt_movie_path goes from the name to the colour's own movie and
+        % to the name colour 1 gives the cell, which is what the masks are matched by — the same
+        % route resolveOverlay takes.
         sp=''; er=''; mi='';
-        if isempty(matched), return; end
-        want = char(base);
-        if exist('spt_channel_stem','file') == 2, want = spt_channel_stem(want); end
+        b = char(base); key = '';
+        if exist('spt_channel_stem','file') == 2, [~, key] = spt_channel_stem(b); end
+        mov = ''; want = b;
+        if ~isempty(key)
+            want = spt_channel_stem(b);
+            if ~isempty(projectDir) && exist('spt_movie_path','file') == 2
+                try, [mov, c1] = spt_movie_path(projectDir, b); if ~isempty(c1), want = c1; end, catch, end
+            end
+        end
         for i = 1:numel(matched)
             [~,sn] = fileparts(matched(i).spt);
-            if strcmpi(sn, want), sp=matched(i).spt; er=matched(i).erSeg; mi=matched(i).mitoSeg; return; end
+            if strcmpi(sn, want), sp=matched(i).spt; er=matched(i).erSeg; mi=matched(i).mitoSeg; break; end
         end
+        if ~isempty(mov), sp = mov; end                % this colour's movie, not colour 1's
+    end
+
+    function P = matchedPathsHook(base)
+        [P.spt, P.er, P.mito] = matchedPaths(base);
+    end
+
+    function TB = trackTB(cellIdx)
+        % Which pages of its movie a cell's frames are, and when its first frame was (spt_time_base):
+        % from the build (Tracks(k).timeBase), else from the cell's own files in tracks/ for a build
+        % made before that field existed. A single-colour cell is stride 1, offset 0, t0 0, so
+        % page = frame + 1 as before; one colour of an interleaved stack is not.
+        TB = spt_time_base('default');
+        if cellIdx>=1 && cellIdx<=numel(buildTracks)
+            T = buildTracks(cellIdx);
+            if isfield(T,'timeBase') && isstruct(T.timeBase) && ~isempty(T.timeBase)
+                TB = spt_time_base('from', T.timeBase);
+            elseif isfield(T,'file') && ~isempty(tracksDir) && isfolder(tracksDir)
+                k = [tracksDir '|' char(T.file)];
+                if isempty(tbCache), tbCache = containers.Map('KeyType','char','ValueType','any'); end
+                if ~isKey(tbCache, k)
+                    try, tbCache(k) = spt_time_base('cell', tracksDir, char(T.file)); catch, tbCache(k) = TB; end
+                end
+                TB = tbCache(k);
+            end
+        end
+        TB.dt_s = trackDt(cellIdx);                    % the clock the build's own times are on
+    end
+
+    function f = trackFrame(cellIdx, t)
+        % The 0-based frame of a value from the build's time column: a frame number, or in seconds
+        % mode the time since the stack's first page, which for a colour that starts one page late
+        % includes its origin t0 (round(t/dt) was one frame off for it). A build that records its
+        % unit (timeBase.unit) is believed over the Time unit dropdown, which may have been changed
+        % since; with a frame-times file the lookup is exact (timeBase.tFrame).
+        TB = trackTB(cellIdx);
+        if isempty(TB.unit), if secsMode(), TB.unit = 's'; else, TB.unit = 'frame'; end, end
+        f = spt_time_base('frames', TB, t);
+    end
+
+    function pg = trackPage(cellIdx, f)
+        % The movie page (1-based) of 0-based frame(s) f of this cell.
+        pg = spt_time_base('page', trackTB(cellIdx), f);
     end
 
     function setBuild(msg,col)
@@ -6985,12 +6520,7 @@ try, spt_ui_white(fig); catch, end
         %
         % The top bar has no room for a status line, so the provenance rides on the tooltips — the
         % one place already attached to the number in question.
-        srcTxt = @(f) tern(strcmp(f,'edited'),   'YOUR value, typed on the Experiment tab — it overrides the files', ...
-                    tern(strcmp(f,'settings'), 'read from Tool 1''s _settings.txt', ...
-                    tern(strcmp(f,'movie'),      'read from the movie''s own metadata', ...
-                    tern(strcmp(f,'xml'),        'read from the tracks XML', ...
-                    tern(strcmp(f,'derived'),    'computed as (width−1) × pixel size', ...
-                                                 'NOT found in this project — this is your value')))));
+        srcTxt = @calSrcText;   % a switch, not five nested terns: MATLAB's parser gives up on those
         % A value nothing in the project supports is TINTED, not just tooltipped. When you open a
         % second project the panel still holds the first one's numbers — it has to hold something —
         % and a confident white box is what made that invisible in the first place. Amber means "this
@@ -7020,6 +6550,7 @@ try, spt_ui_white(fig); catch, end
             else,               lblProj.Text = ['Calibration: ' pc.why]; end
         end
     end
+
 
     function h = exptCtlNow(), h = exptCtl; end   % live handle (an anonymous @() would capture [])
 
@@ -7082,6 +6613,50 @@ try, spt_ui_white(fig); catch, end
 end
 
 % ============================ local helpers ============================
+% ---- two colours: the parts that need no shared state, outside the nested scope (MATLAB parses
+% the nested functions as ONE unit, and the app is close to the size it can parse) ----------------
+function P = partnerPx(T, cellIdx, projectDir, pxc)
+% The cell's OTHER colour for the players (spt_pair_partner's .px): its tracked spots at this
+% colour's frame for the same timepoint, in this movie's 1-based pixels. [] for a one-colour cell.
+% Never fatal: a player without it still plays its own colour.
+P = [];
+if isempty(T) || cellIdx < 1 || cellIdx > numel(T), return; end
+try, O = spt_pair_partner(T, cellIdx, projectDir, struct('pxUm', pxc)); catch, return; end
+if ~isempty(O) && O.ok, P = O.px; end
+end
+
+function v = pdOfCol(pk, pdRaw, c)
+% One track's distance to each of the cell's other colours (a QC record's PD field).
+v = struct();
+for q = 1:numel(pk), v.(pk{q}) = finiteCol(pdRaw{q}, c); end
+end
+
+function [items, data] = pairDistItems(recs, items, data)
+% The QC "near" filter's entries for the cell's other colour(s), ahead of the organelles: in a
+% two-colour build it is the question the build was made for. The distance is to the nearest spot
+% of that colour at the same timepoint; "far" is a finite 5 um and "not imaged" is left out.
+pk = {};
+for q = 1:numel(recs)
+    if isfield(recs{q}, 'PD'), pk = union(pk, fieldnames(recs{q}.PD)'); end
+end
+for q = 1:numel(pk)
+    items{end+1} = sprintf('%s ≤ (median)', pk{q});  data{end+1} = [pk{q} '|med']; %#ok<AGROW>
+    items{end+1} = sprintf('%s ≤ (closest)', pk{q}); data{end+1} = [pk{q} '|min']; %#ok<AGROW>
+end
+end
+
+function t = calSrcText(f)
+% Where a calibration number came from, for its tooltip (setCalStatus).
+switch f
+    case 'edited',   t = 'YOUR value, typed on the Experiment tab — it overrides the files';
+    case 'settings', t = 'read from Tool 1''s _settings.txt';
+    case 'movie',    t = 'read from the movie''s own metadata';
+    case 'xml',      t = 'read from the tracks XML';
+    case 'derived',  t = 'computed as (width−1) × pixel size';
+    otherwise,       t = 'NOT found in this project — this is your value';
+end
+end
+
 function p = firstExisting(cands)
 p = '';
 for i = 1:numel(cands)
@@ -7237,16 +6812,6 @@ function s = numOrDash(v)
 % A number, or an em dash when it could not be computed. Printing 'NaN' in a results table invites
 % it being read as a value; a dash says the cell did not answer.
 if isempty(v) || ~isscalar(v) || ~isfinite(v), s = '—'; else, s = sprintf('%.4g', v); end
-end
-
-function s = csvq(t)
-% One CSV field, quoted — a condition named "WT, day 2" must not become two columns.
-t = char(t);
-if any(t == ',') || any(t == '"') || any(t == newline)
-    s = ['"' strrep(t,'"','""') '"'];
-else
-    s = t;
-end
 end
 
 function y = round4(x), if isfinite(x), y = round(x,4); else, y = x; end, end

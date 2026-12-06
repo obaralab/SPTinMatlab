@@ -71,7 +71,8 @@ drives Tool 4's cross-condition Compare. It lives with the project as `<project>
 ### 2.1 Repository
 ```
 SPTinMatlab/
-├── run_track.m run_curate.m run_analysis.m run_contactsites.m   launchers (Tools 1-4)
+├── run_track.m run_curate.m run_analysis.m launchers (Tools 1-3)
+├── run_contactsites.m run_twocolour.m    Tool 4: contact sites, or two tracked colours (dcSPT)
 ├── spt_setup.m                        every tool on the path (the launchers and tests call it)
 ├── spt_run_tests.m                    run the *_smoke.m tests; each starts with the toolkit off the path
 ├── README.md                          quick overview
@@ -95,6 +96,11 @@ SPTinMatlab/
 │   ├── 4_diffusion/                   spt_fit_msd, spt_msd_sweep, spt_track_diffusion,
 │   │                                    spt_confine_flags, spt_step_states, spt_track_states, spt_quiver_tracks
 │   ├── 5_bleaching/                   spt_bleaching, spt_pbsa_steps
+│   ├── 6_two_colour/                  spt_pair_clock, spt_channel_registration, spt_partner_distance,
+│   │                                    spt_pair_build (two colours of one cell, called by the build);
+│   │                                    spt_pair_cells, spt_pair_keys, spt_pair_overlay,
+│   │                                    spt_pair_partner (one colour drawn in the other's movie).
+│   │                                    The pair analyses are in tool3_dcspt.
 │   ├── app/spt_analyze_app.m          the tab app; MODE selects the tab set (Experiment always tab 1):
 │   │                                    'curate'       → Tool 2: Experiment · Import & Curate
 │   │                                    'analysis'     → Tool 3: Experiment · Build / Analyse
@@ -120,13 +126,27 @@ SPTinMatlab/
     │                                    cs_engage_examples, cs_cell_summary
     ├── 6_compare_and_export/          cs_experiment_aggregate, cs_advisor_* (+ export_template/)
     ├── 7_landscape/                   cs_tessellate, cs_diffusion_landscape
-    ├── app/                           cs_window_picker, spt_compare_tab, cs_advisor_viewer
+    ├── app/                           cs_window_picker, spt_engage_tab, spt_compare_tab,
+    │                                    cs_advisor_viewer
+    └── tests/
+└── tool3_dcspt/                       TOOL 4 for two tracked colours · dcSPT (tool3_dcspt/README.md)
+    ├── 1_pair_analyses/               spt_pair_spots (the one table of both colours' spots),
+    │                                    spt_pair_steps, spt_pair_drift, spt_comotion, spt_comotion_null,
+    │                                    spt_pair_kinetics, spt_pair_hmm, spt_pair_events
+    ├── 2_dcspt_files/                 spt_dcspt_project (a dcSPT project read, its clock checked),
+    │                                    spt_dcspt_trackstruct (dcSPT's two-colour TrackStruct)
+    ├── app/                           spt_dcspt_app (its own window: Experiment · Pairs · dcSPT files),
+    │                                    spt_pairs_tab, spt_dcspt_files_tab
     └── tests/
 ```
-The tools keep their own windows (`run_curate`, `run_analysis`, `run_contactsites`) and their own
-drivers; they share the project folder, the manifest and the build. **Four tools since the split:**
-curation is Tool 2 (Experiment + Import & Curate), building the TrackStruct and reading it back is
-Tool 3 (Build, QC & vectors — one tab), and the contact-site work is Tool 4. The build takes its
+The tools keep their own windows (`run_curate`, `run_analysis`, `run_contactsites`, `run_twocolour`) and
+their own drivers; they share the project folder, the manifest and the build. **Four tools since the
+split:** curation is Tool 2 (Experiment + Import & Curate), building the TrackStruct and reading it
+back is Tool 3 (Build, QC & vectors — one tab), and Tool 4 is one of two: the contact-site work
+(`run_contactsites`) for one tracked colour against organelle masks, or **dcSPT** (`run_twocolour`,
+`tool3_dcspt/app/spt_dcspt_app.m`) for two tracked colours of the same cells. dcSPT has a window of
+its own rather than a mode of `spt_analyze_app`, so it never has to fit inside that file's parse
+limit (below); it reads the project's active build and never writes it. The build takes its
 input from `tracks/` on disk rather than from the curation tab's state — `onBuild` picks the pattern
 with `curatePattern()`, preferring `*_tracks_curated.xml` — so the two are genuinely separable and
 each window is one job. (`run_analyze`, the name of Tool 4 when there were three tools, has been
@@ -136,8 +156,15 @@ which keeps its own state and takes everything it needs from the host in one con
 `anaDir`, `ensureCSW`, `ensureDD`, `csw`, `dd`, `exptCtl`, `matched`, `siteTrackStats`. It reads that
 state and never writes it, because comparing must not change what is compared. The host builds the
 context from NESTED functions, not `@() CSW`: an anonymous handle captures the value at construction,
-so the tab would read the empty `CSW` the app starts with for the whole session. The other five
-contact-site tabs are still in `spt_analyze_app.m` behind the `analyze` mode.
+so the tab would read the empty `CSW` the app starts with for the whole session. **Engagement**
+followed (`tool3_contactsites/app/spt_engage_tab.m`; its context: `tracks`, `projectDir`, `anaDir`,
+`exptCtl`, `keepCells`, `resolveOverlay`, `trackPx`, `log`; the host calls into it through
+`tabDo(name, what, ...)`), and dcSPT's **Pairs** tab was written that way
+(`tool3_dcspt/app/spt_pairs_tab.m`; context `tracks`, `projectDir`, `anaDir`). Contact sites, Refine,
+Sites, Dwell and Landscape are still in
+`spt_analyze_app.m` behind the `analyze` mode. Moving tabs out matters for more than reading: MATLAB
+parses the file and all its nested functions as one unit, and fails ("too complicated or too big")
+at about 327 nested functions. The app has 309.
 
 ### 2.2 A dataset / project folder (Tool 1 input, Tool 2 input)
 ```

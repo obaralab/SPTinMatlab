@@ -6,7 +6,7 @@ stay, whether they are slowed, and how that differs between conditions.
 
 It starts from a **TrackStruct** built by Tool 3 (see [`../tool2_analyze`](../tool2_analyze)). Its
 window is the shared app `../tool2_analyze/app/spt_analyze_app.m`; this folder holds the calculations,
-plus the two windows that are big enough to have their own file. The folder name is older than the tool
+plus the windows and tabs that have a file of their own (`app/`). The folder name is older than the tool
 numbers: `tool3_contactsites` holds **Tool 4**.
 
 New to the code? Read **[../docs/HOW_TRACKING_WORKS.md](../docs/HOW_TRACKING_WORKS.md)** first. Then
@@ -127,6 +127,7 @@ These work on the whole cell, not on picked sites: every step is near the organe
 | File | What it is |
 |---|---|
 | `cs_window_picker` | The Contact sites tab: one density image per window; click to detect, add or remove sites. |
+| `spt_engage_tab` | The Engagement tab: whether molecules slow down at the organelle, per cell. |
 | `spt_compare_tab` | The Compare tab: sites and dwell grouped by condition, with statistics. |
 | `cs_advisor_viewer` | Browse an exported folder, or the published VAPB dataset. |
 

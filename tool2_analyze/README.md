@@ -9,7 +9,9 @@ Two tools live in this folder, because they share one window:
 
 The window itself is `app/spt_analyze_app.m`. It also serves **Tool 4**, whose calculations are in
 [`../tool3_contactsites`](../tool3_contactsites). The folder names are older than the tool numbers:
-`tool2_analyze` holds Tools 2 and 3, and `tool3_contactsites` holds Tool 4.
+`tool2_analyze` holds Tools 2 and 3, and `tool3_contactsites` holds Tool 4. A project tracked in two
+colours goes from Tool 3 to the other Tool 4, **dcSPT** ([`../tool3_dcspt`](../tool3_dcspt),
+`run_twocolour`), which has a window of its own.
 
 New to the code? Read **[../docs/HOW_TRACKING_WORKS.md](../docs/HOW_TRACKING_WORKS.md)** first. Then
 type `help <name>` for any function below: the core ones start with **IN PLAIN WORDS**, **HOW TO CALL
@@ -25,6 +27,10 @@ IT** and an **EXAMPLE**.
    which cells, and     which organelles,        reject bad tracks;      D, MSD,         how many dyes;
    where every file     and each spot's          build the TrackStruct   confinement     signal decay
    goes                 distance to them         analysis/<name>.mat
+
+  6_two_colour   two colours of one cell: one clock, the registration record, each colour's
+                 distance to the other (called by the build); one colour drawn in the other's
+                 movie. dcSPT's pair analyses are in ../tool3_dcspt
 
   app      the window (Tools 2, 3 and 4) and the track viewer used for curating
   tests    automatic checks; run them with  spt_run_tests('tool2')
@@ -107,6 +113,22 @@ The full list of fields is in [../docs/EXPORTS_field_guide.html](../docs/EXPORTS
 |---|---|
 | `spt_bleaching` | **Per track**: how many dyes, and the background. **Per movie**: how fast the signal decays. |
 | `spt_pbsa_steps` | Finds the sudden drops in one brightness trace. |
+
+### `6_two_colour` — two colours of one cell
+
+| Function | What it does |
+|---|---|
+| `spt_pair_clock` | Puts both colours' frames on one integer clock, the acquisition timepoint. It says whether the two are matched, subsampled, partial or disjoint. |
+| `spt_channel_registration` | The record of how the colours were registered: done upstream (read from a RingTIRF log), a translation, an affine fitted from beads, or assumed. It lives in `channel_registration.json`. |
+| `spt_partner_distance` | Each localization's distance to the other colour at the same timepoint, in `dist.<other>`. "Far" (5 µm) and "not imaged" (NaN) are kept apart. |
+| `spt_pair_build` | Finds the colours of each cell in a build and pairs them both ways. `TrackImporter_direct` calls it. |
+| `spt_pair_cells` | Which elements of a build are colours of one cell (`<cell>__<key>`). The one rule the build, the spot table, the players and the Pairs tab use. |
+| `spt_pair_keys` | The other colours a build carries a distance to: what the Engagement and QC "near" lists offer. |
+| `spt_pair_overlay` | The other colour placed in this colour's movie: at this colour's frame for the same timepoint, in this colour's coordinates (registered forwards or backwards). |
+| `spt_pair_partner` | The same, from a build: what the players draw. |
+
+These stay here because the build and the players of Tools 2–4 use them. dcSPT's pair analyses, which
+only the dcSPT tool runs, are in [`../tool3_dcspt`](../tool3_dcspt).
 
 ### `app` — the window
 

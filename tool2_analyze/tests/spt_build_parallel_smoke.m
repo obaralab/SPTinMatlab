@@ -51,7 +51,7 @@ assert(n == 4, 'ProgressFcn was called %d times for 4 cells', n);
 assert(numel(TS) == 3 && isequal({TS.file}, {'cellA', 'cellB', 'cellC'}), 'serial build: wrong cells or order');
 assert(isequal(fieldnames(TS)', {'file','lengths','matrix','center','rawSteps','steps','MSDdata','MSD', ...
     'MSDerror','MSDstdev','CSD','CSDnorm','rawVector','vector','intens','allSpots','dist','trackIDs', ...
-    'geoStep','geoDim','tSec','frameInterval','calib'}), 'the TrackStruct''s fields moved');
+    'geoStep','geoDim','tSec','frameInterval','calib','timeBase','pairing'}), 'the TrackStruct''s fields moved');
 TP = TrackImporter_direct(td, a{:}, 'Parallel', true);
 assert(isequaln(TS, TP), 'the parallel build differs from the one-at-a-time build');
 fprintf('build: parallel == one at a time (3 cells, the empty one skipped), fields in their usual order\n');

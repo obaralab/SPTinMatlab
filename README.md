@@ -47,8 +47,15 @@ run_track('/path/to/project')   % Tool 1 opened on that project: folders filled,
 run_curate        % Tool 2  spt_curate_app  — Experiment · Import & Curate
 run_analysis      % Tool 3  spt_analyze_app — Experiment · Build / Analyse
 run_contactsites  % Tool 4  spt_analyze_app — Experiment · Contact sites · Refine · Sites · Dwell
-                  %                           · Engagement · Compare
+                  %                           · Engagement · Compare · Landscape
+run_twocolour     % Tool 4  spt_dcspt_app   — Experiment · Pairs · dcSPT files  (two colours)
 ```
+
+After Tool 3's build a project goes to ONE of two Tool 4s: **Contact Sites** (`run_contactsites`),
+for one tracked colour against organelle masks, or **dcSPT** (`run_twocolour`), for two tracked colours
+of the same cells (`<cell>__ch1`, `<cell>__ch2`): do they move together, how long do they stay
+together, what happened to each pair. It also opens projects the dcSPT toolkit wrote (`<cell>_c1`,
+`<cell>_c2`) and writes dcSPT's two-colour TrackStruct.
 
 The toolkit had three parts until building and QC became their own tool: what was "Tool 3: Analyze"
 (`run_analyze`, now removed) is Tool 3 (**Analysis** — build, MSD/D, QC, track export) plus Tool 4
@@ -90,7 +97,7 @@ state, so you can build without Tool 2 open, and re-build after re-curating a si
 
 ```
 SPTinMatlab/
-├── run_track.m  run_curate.m  run_analysis.m  run_contactsites.m   ← the four launchers
+├── run_track.m  run_curate.m  run_analysis.m  run_contactsites.m  run_twocolour.m   ← the launchers
 ├── README.md                   ← this file
 │
 ├── spt_setup.m                 ← puts every tool on the path (for your own scripts)
@@ -113,6 +120,8 @@ SPTinMatlab/
 │   ├── 3_curate_and_build/     ← rejected tracks; build the TrackStruct (TrackImporter_direct)
 │   ├── 4_diffusion/            ← MSD and D, D at every localization, confinement, diffusive states
 │   ├── 5_bleaching/            ← photobleaching steps and decay
+│   ├── 6_two_colour/           ← two colours of one cell: one clock, registration, partner distance,
+│   │                             the other colour in the players (what the build and Tools 2–4 need)
 │   ├── app/                    ← spt_analyze_app (the window of Tools 2, 3 and 4), track_viewer,
 │   │                             spt_experiment_panel (the Experiment tab of all four tools)
 │   └── tests/
@@ -125,7 +134,14 @@ SPTinMatlab/
 │   ├── 5_engagement/           ← Engagement: are molecules slowed at the organelle?
 │   ├── 6_compare_and_export/   ← Compare: pool by condition; the export for the advisor format
 │   ├── 7_landscape/            ← Landscape: maps of D
-│   ├── app/                    ← the site picker, the Compare tab, the export viewer
+│   ├── app/                    ← the site picker, the Engagement and Compare tabs, the export viewer
+│   └── tests/
+│
+├── tool3_dcspt/                ← TOOL 4 for two colours (dcSPT) — map: tool3_dcspt/README.md
+│   ├── 1_pair_analyses/        ← dcSPT's pair analyses: co-motion and its null, drift, pair kinetics,
+│   │                             the two-state pair model, pair events
+│   ├── 2_dcspt_files/          ← dcSPT projects read here; dcSPT's two-colour TrackStruct written
+│   ├── app/                    ← spt_dcspt_app (its window), the Pairs and dcSPT files tabs
 │   └── tests/
 │
 └── docs/

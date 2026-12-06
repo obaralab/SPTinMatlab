@@ -84,10 +84,13 @@ fid = fopen(xmlPath, 'w');
 if fid < 0, error('spt_write_outputs:xml','cannot write %s', xmlPath); end
 c2 = onCleanup(@() fclose(fid));
 fprintf(fid, '<?xml version="1.0" encoding="UTF-8"?>\n');
-fprintf(fid, ['<Tracks nTracks="%d" frameInterval="%.6g" spaceUnit="um" timeUnit="s"' ...
-    ' t0="%.6g" channel="%s" frameStride="%d" frameOffset="%d" times="%s">\n'], ...
-    numel(R.xmlTracks), dt, t0, getf_(R,'chKey',''), getf_(R,'frameStride',1), getf_(R,'frameOffset',0), ...
-    tern_(isfield(R, 'tFrame_s') && ~isempty(R.tFrame_s), 'file', 'uniform'));
+% The root says which pages this colour is and when it started. spt_time_base reads it back and the
+% filtered and curated files copy it, so every later file can still say which page a frame was.
+TB = spt_time_base('from', struct('t0_s', t0, 'chKey', getf_(R,'chKey',''), ...
+    'frameStride', getf_(R,'frameStride',1), 'frameOffset', getf_(R,'frameOffset',0), 'nFrames', getf_(R,'nFrames',NaN)));
+TB.times = tern_(isfield(R, 'tFrame_s') && ~isempty(R.tFrame_s), 'file', 'uniform');
+fprintf(fid, '<Tracks nTracks="%d" frameInterval="%.6g" spaceUnit="um" timeUnit="s"%s>\n', ...
+    numel(R.xmlTracks), dt, spt_time_base('attrs', TB));
 for k = 1:numel(R.xmlTracks)
     T = R.xmlTracks{k};
     fprintf(fid, '  <Track TRACK_ID="%d">\n', T.tid);

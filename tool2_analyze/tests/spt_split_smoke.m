@@ -2,8 +2,10 @@ function spt_split_smoke()
 % Verify the 4-tool split: spt_analyze_app builds in each mode with the right tab set + 1..N numbering,
 % the Tool 2 wrapper (spt_curate_app == 'curate') opens the curate tabs, and setting a project in
 % ANALYZE mode does not crash on the absent Import & Curate tab (the guarded embedImportCurate path).
-% Four tools now: curation (Tool 2), building and reading the build (Tool 3), and the contact-site
-% work (Tool 4). 'analyze' is kept as the old name for 'contactsites' and is checked below.
+% Four tools now: curation (Tool 2), building and reading the build (Tool 3), and Tool 4, which is
+% either the contact-site work or, for two tracked colours, the dcSPT tool (its own window,
+% spt_dcspt_app, checked at the end). 'analyze' is kept as the old name for 'contactsites' and is
+% checked below.
 addpath(fileparts(fileparts(fileparts(mfilename('fullpath')))));   % the toolkit's top folder (this test is in <tool>/tests)
 spt_setup();                                                        % every tool, with its subfolders, on the MATLAB path
 % The reference project is OPTIONAL to this test: every tab-set assertion below is built from the
@@ -64,6 +66,16 @@ fd = spt_analyze_app();                                   % and the default is t
 td = tabTitles(findobj(fd,'Type','uitabgroup'));
 assert(isequal(td(:)', want.contactsites), 'the default mode should be the contact-site tool');
 delete(fd);
+
+% Tool 4's other branch: two tracked colours. Its own window, numbered 1..N like the others, and a
+% Pairs tab in none of spt_analyze_app's modes (above).
+fx = spt_dcspt_app();
+[tx, nx] = tabTitles(findobj(fx,'Type','uitabgroup'));
+assert(isequal(tx(:)', {'Experiment','Pairs','dcSPT files'}) && isequal(nx(:)', 1:3), ...
+    'the dcSPT tool should open Experiment | Pairs | dcSPT files, got: %s', strjoin(tx,' | '));
+assert(~isempty(findProjectField(fx)), 'the dcSPT tool has a project box');
+fprintf('spt_dcspt_app -> %s\n', strjoin(tx,' | '));
+delete(fx);
 
 fprintf('\nALL 4-TOOL SPLIT ASSERTIONS PASSED.\n');
 end

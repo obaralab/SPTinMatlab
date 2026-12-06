@@ -1,7 +1,21 @@
 # Dual-colour tracking — what exists, what is missing, and a plan
 
-Branch: `dual-color-tracking`. Nothing in this document has been implemented yet; it is the plan and
-the survey it rests on. Written against commit a5cc3f1.
+Written against commit a5cc3f1 as a plan. **Status, 2026-12-05:** stage 1 is done.
+- **Stage A of §7** is done: each colour keeps its own pages, time origin and movie from Tool 1
+  through curation and the build.
+- **Stage B of §7** is done: one clock for both colours, a recorded registration, and each colour's
+  distance to the other. This covers the old stages 2 and 3.
+- **Stage C of §7** is done: dcSPT's pair analyses run on a build, through one spot table made from
+  the two colours of a cell.
+- **Stage D of §7** is done: the other colour drawn in Curate and the players, offered in the
+  channel lists, and a Pairs tab.
+- **The dcSPT tool** is built: Tool 4 for two tracked colours, beside contact sites, in its own
+  window (`run_twocolour`, `tool3_dcspt/`). It holds the pair analyses and the Pairs tab (§7.4).
+- **Stage E of §7** is done: a dcSPT project opens in the dcSPT tool, its clock is checked against
+  dcSPT's own timepoints, and dcSPT's two-colour TrackStruct is written from a build (§7.5).
+
+§7 is the plan for bringing dcSPT's pair analyses in. §7.1, §7.2, §7.3 and §7.5 say how stages B, C, D
+and E were built.
 
 The target: track TWO species in the same cell, where one colour may carry **half the frames** of the
 other (interleaved acquisition, or a strobed second colour), and ask what the two do to each other.
@@ -201,12 +215,13 @@ against the wrong denominator.
 
 Each stage is independently useful and independently testable.
 
-**Stage 0 — time.** *(the matcher is DONE, on this branch)* `spt_time_match` puts two colours on one
-clock: for each localization of A, the nearest localization of B within a tolerance that defaults to
-half of B's own spacing — so a half-rate partner matches every frame and the time gap is reported
-rather than hidden, while a real gap in B comes back **unmatched rather than crossed**. Unmeasured is
-not far, and the test pins that distinction. What remains in this stage: recording `dt_s` / `t0_s`
-per source on the cell record, which needs the acquisition answers in §5.
+**Stage 0 — time.** *(changed)* `spt_time_match`, a seconds-with-tolerance matcher, was written and
+then **removed** (9db5b56): nothing but its test called it, and seconds are derived numbers (one
+nominal `finterval`, no per-page timestamps), so two colours are better related by the integers the
+acquisition gives — pages and timepoints — as dcSPT does. What this stage needed is done:
+`spt_time_base` gives each colour's page and time for any frame, and the build records `dt_s`,
+`t0_s`, stride and offset per cell (`Tracks(k).timeBase`). The rule "a partner that was not imaged
+is unmeasured, not far" still stands for stage 3.
 
 **Stage 1 — two tracked sources per cell.** *(DONE, on this branch.)* Tool 1's Detect tab has a
 **channel** dropdown and a per-channel **dt** beside the de-interleave control. A project declares
@@ -231,9 +246,12 @@ The back-link is taught the token: `matchedPaths` strips it before looking for t
 two colours share one stack. The importer needed nothing — it pairs a CSV to an XML by the same
 tokened stem.
 
-**Stage 2 — registration.** Driver + a stored transform + residual reporting.
+**Stage 2 — registration.** Driver + a stored transform + residual reporting. *(Done as part of
+stage B in §7: `spt_channel_registration`. Fitting is from bead pairs given to it; finding the beads
+is not part of it.)*
 
-**Stage 3 — partner distance.** `spt_partner_distance` writing `dist.<key>`. At this point
+**Stage 3 — partner distance.** *(Done as part of stage B in §7, on integer timepoints rather than
+`tMatch` in seconds.)* `spt_partner_distance` writing `dist.<key>`. At this point
 `cs_mito_engage`, `cs_track_occupancy`, `cs_zone_kinetics` and the Tool 4 dwell machinery all work on
 colour-vs-colour with no changes.
 
@@ -251,7 +269,7 @@ grouping those by condition.
 Independent of dual colour, but each becomes a correctness bug under it. Verified in the code, not
 taken on trust.
 
-1. **The de-interleave mapping is passed to the player and ignored.** `spt_app.m:1336` sets
+1. *(fixed 2026-12-05)* **The de-interleave mapping is passed to the player and ignored.** `spt_app.m:1336` sets
    `R.frameStride` / `R.frameOffset` with a comment saying it is so the overlay reads the right
    page — and `spt_track_movie.m` never reads either field (zero occurrences). Every viewer still
    does `page = frame + 1`, which is **wrong by the stride** on a de-interleaved run. This is the
@@ -280,3 +298,277 @@ taken on trust.
    which is weaker and needs stating in any figure legend.
 5. **What is the question?** "Do the two colocalize", "how long does an encounter last", and "is A
    slowed near B" need the same plumbing but different headline numbers.
+
+---
+
+## 7. Bringing dcSPT's pair analyses in (2026-12-05)
+
+The decision: two different tracked species are to be related **inside** this pipeline, not only in
+dcSPT. A survey of dcSPT found that almost all of its pair analyses need only a flat spot table —
+track, colour, timepoint, x, y — plus each colour's dt: co-motion with its far-field and
+time-shifted nulls, drift, pair kinetics (Schmitt trigger, Kaplan–Meier), the two-state pair HMM,
+pair events. Only its channel registry and track-end check need dcSPT's own data model. dcSPT does
+no chromatic registration; on RingTIRF data it is done before tracking (bead warp of far-red onto
+red, plus a residual shift).
+
+Each colour stays a cell of its own (`<cell>__<key>`, as Tool 1 writes it). The pair is found by the
+name: same `<cell>`, different keys.
+
+| stage | what | status |
+|---|---|---|
+| **A** | Tools 2–4 keep each colour's pages, origin and movie (`spt_time_base`, `Tracks(k).timeBase`, the players, `matchedPaths`) | **done** |
+| **B** | the pairing core: both colours on integer timepoints (page index), a registration record (done upstream / translation / bead transform, with its residual), the partner distance into `dist.<key>` with "not imaged" kept apart from "far" | **done** (§7.1) |
+| **C** | dcSPT's analyses, ported with their tests: `dc_steps`, `dc_comotion`, `dc_comotion_null`, `dc_drift`, `dc_pair_kinetics`, `dc_pair_hmm`, `dc_pair_events` | **done** (§7.2) |
+| **D** | UI: both colours drawn together in Curate and the players; a Pairs tab; the partner colour in the engagement channel list | **done** (§7.3) |
+| **E** | compatibility: open dcSPT projects (`<cell>_c1` / `_c2`, one underscore), write its two-colour TrackStruct (`isCh2`) | **done** (§7.5) |
+
+### 7.1 Stage B as built
+
+These are the rules the code follows, in `tool2_analyze/6_two_colour/`.
+
+**The clock** (`spt_pair_clock`). Colour c's frame f is page `phase + f·unit` of the faster page
+clock, where:
+- `unit = stride · r` and `phase = offset · r`;
+- `r` is the page-interval ratio, 1 unless the colours are separate stacks at different rates.
+
+The timepoint is `floor((phase + f·unit) / P)`, with `P = min(unit_a, unit_b)`. This gives:
+- interleaved: tp = f for both;
+- two stacks at one rate: tp = f for both;
+- every 4th page beside every 2nd: tp = 2f;
+- 20 ms beside 10 ms: tp = 2f.
+
+Page intervals that are not a whole multiple of each other are refused. Separate stacks are taken to
+start together, because no file records an offset between them, and the clock's sentence says so.
+
+**The registration** (`spt_channel_registration`, `<project>/channel_registration.json`). There is a
+project default, and a per-cell record wins for its cell. The kinds are `upstream`, `translation`,
+`affine` (fitted from bead pairs, with a leave-one-out residual) and `assumed`. A translation or
+affine names the colour it moves, and it is applied before any distance is taken. Without a record
+no distance is computed, unless `assumeRegistered` is set, which is then recorded.
+
+**The distance** (`spt_partner_distance`). The partner is the other colour's nearest localization at
+the same timepoint. By default that means its tracked ones, so each partner has a track. Each answer
+is one of three:
+
+| answer | value in `dist.<other>` | status |
+|---|---|---|
+| a partner within `farUm` (5 µm) | the distance | 1 |
+| imaged, nothing that near (or nothing at all) | `farUm` | 2 |
+| the other colour has no frame at that timepoint | NaN | 3 |
+
+`farUm` is finite on purpose. The engagement, occupancy and zone-kinetics drivers keep `isfinite`
+distances. So a far localization counts as "not near", and a not-imaged one leaves both numerator and
+denominator. Inf would have been dropped as if unmeasured.
+
+**The build** (`spt_pair_build`, called at the end of `TrackImporter_direct`). It finds
+`<cell>__<key>` siblings by the key in `timeBase.channel` and pairs them both ways. It also records
+`timeBase.unit`, and `timeBase.tFrame` when the frames came from a frame-times file. The second is
+what lets a seconds build go back to exact frames on RingTIRF movies, whose frames are uneven
+because the organelle frames are skipped.
+
+**Not in B, deliberately:**
+- `interpolate` / `hold` time matching (only `same` and `nearest` exist);
+- finding beads (`'fit'` takes matched bead pairs);
+- adding the partner colour to `channels.json` or the UI (stage D).
+
+Until stage D, call the drivers with `key` set to the other colour.
+
+### 7.2 Stage C as built
+
+The seven analyses are in `tool3_dcspt/1_pair_analyses/` (with `spt_pair_spots`), under this
+toolkit's names so that both toolkits can be on one path. They were built in
+`tool2_analyze/6_two_colour/` and moved with the dcSPT tool (§7.4):
+
+| dcSPT | here | what it gives |
+|---|---|---|
+| `dc_steps` | `spt_pair_steps` | every track's steps, keyed by the timepoint the step starts at |
+| `dc_drift` | `spt_pair_drift` | the motion the whole field shares, per timepoint, taken out of the steps |
+| `dc_comotion` | `spt_comotion` | step dot products of nearby tracks, binned by separation |
+| `dc_comotion_null` | `spt_comotion_null` | the far-field and time-shifted nulls: how many steps before co-motion stops being noise |
+| `dc_pair_kinetics` | `spt_pair_kinetics` | on and off rates of colour-1/colour-2 pairs (Schmitt trigger, Kaplan–Meier, censoring) |
+| `dc_pair_hmm` | `spt_pair_hmm` | bound or free, frame by frame, from how a pair's separation moves; k_off from that |
+| `dc_pair_events` | `spt_pair_events` | each pair's story in words, and the same pooled over cells |
+
+The method and the numbers are dcSPT's. Their tests came across too (`spt_comotion_smoke`,
+`spt_pair_kinetics_smoke`, `spt_pair_hmm_smoke`, `spt_pair_events_smoke`) and pass with the same
+values.
+
+**The bridge** (`spt_pair_spots`). dcSPT's analyses take one table of spots, both colours together.
+`D = spt_pair_spots(Tracks, '<cell>', projectDir)` makes it from a build:
+- it finds the cell's two colours by name, `<cell>__<key>`, sorted by key;
+- `trackId` is unique across the cell: colour 1's tracks first, colour 2's after;
+- `tp` is the acquisition timepoint from `spt_pair_clock`, so a subsampled colour has gaps;
+- `x`, `y` are registered: the colour the record moves is moved, as for the partner distance;
+- `frame`, `page`, `trackLocal` and `trackIdSrc` lead back to the movie and the tracks file;
+- `D.dt` is the seconds per timepoint, for `opts.dt` of the kinetics and the HMM.
+
+With no registration recorded it refuses, unless `assumeRegistered` is passed, which `D.regText`
+then says. Where the frames came from a frame-times file, `D.dt` is the nominal interval, and
+`D.text` says the rates are per nominal timepoint.
+
+```matlab
+D = spt_pair_spots(Tracks, 'cellA', projectDir);
+S = spt_pair_drift(spt_pair_steps(D));
+R = spt_comotion(S, struct('nearUm', 0.5));
+K = spt_pair_kinetics(D, struct('dt', D.dt));
+E = spt_pair_events(K, struct('cell', D.cell));
+```
+
+**Not ported, deliberately:**
+- `dc_track_ends` and `dc_spot_intensity`: they read pixels through dcSPT's data model. Without an
+  ends table a track that stops is still counted as censored, marked "not checked" for why it
+  stopped. `opts.ends` still takes the table if one is made elsewhere.
+- `dc_comotion_view` and `dc_pair_panel`: UI, which is stage D.
+- The parts of dcSPT's tests that drive those (co-motion items 8–9, kinetics item 5).
+
+### 7.3 Stage D as built
+
+**Drawing one colour in the other's movie** (`spt_pair_overlay`). Curate and the players show one
+colour's movie. The other colour is drawn on top after two corrections:
+- **the moment**: each of its spots goes to this colour's frame at the same timepoint
+  (`spt_pair_clock`). A spot at a timepoint this colour has no frame for is not drawn, and counted;
+- **the place**: the registration record moves it into this colour's coordinates. That is forwards
+  when the record moves the other colour, and backwards (`spt_channel_registration('inverse')`)
+  when it moves this one.
+
+Unlike the partner distance, the overlay is drawn when no registration is recorded. It then says
+"drawn AS TRACKED", because looking at the two together is how one finds out whether they need
+registering.
+
+**Where it is drawn:**
+- **Curate** (`track_viewer`): opening `<cell>__ch1` finds `<cell>__ch2` in the same folder, with
+  the same file suffixes. An "Other: ch2" toggle draws its tracks on the overview in cyan. In the
+  selected-track panel its spots at the frame on screen are ringed, with 10-frame trails. The title
+  says how many are there, or that the other colour was not imaged at this timepoint. The label
+  beside the toggle says "registered" or "NOT registered". It changes nothing about the curation.
+- **The players** (`spt_track_movie`): `R.partner` carries the other colour, already placed and in
+  the movie's pixels (`spt_pair_partner(..., struct('pxUm', px)).px`). A toggle named for the other
+  colour draws it as open circles with short trails. The QC player (Tool 3) and the Sites player
+  (Tool 4) pass it. The Dwell tab's animation draws its own frames and does not show it yet.
+
+**The channel lists.** `spt_pair_keys` lists the other colours a build carries a distance to.
+- The **Engagement** zone offers them after the reference channels ("ch2 (other colour)").
+- The QC **"near"** filter offers them first ("ch2 ≤ (median)", "ch2 ≤ (closest)").
+
+A cell paired without a registration has no distance, so it offers nothing.
+
+**The Pairs tab** (built in Tool 3; since §7.4 in the dcSPT tool, `tool3_dcspt/app/spt_pairs_tab.m`).
+It works like the Compare tab: its
+own state, and a context struct for what it needs from the app (`tracks`, `projectDir`, `anaDir`).
+- It lists the build's two-colour cells (`spt_pair_cells`) and runs them in this order:
+  `spt_pair_spots` → `spt_pair_steps` → `spt_pair_drift` → `spt_comotion` → `spt_comotion_null` →
+  `spt_pair_kinetics` → `spt_pair_hmm` → `spt_pair_events`.
+- "moving together only" times only the pairs with co-motion z ≥ 2, as dcSPT's app does.
+- It draws co-motion against separation (with the far-field null), the time-together survival
+  (with chance and the two-state model), the events table, and the picked pair's separation over
+  time (the stretch shaded, the frames the model calls bound marked).
+- **Export** writes `analysis/pairs/<cell>_pairs.mat` and `<cell>_pair_events.csv`. **Run all** does
+  every cell and pools the events: `pair_events_all.csv`, `pair_events_summary.txt`.
+- Without a registration it refuses, says how to record one, and offers "assume registered".
+
+**The app is at the size MATLAB can parse.** MATLAB parses `spt_analyze_app.m` and all its nested
+functions as one unit. Stage D's first version pushed it over ("The input was too complicated or
+too big for MATLAB to parse"). So:
+- the two-colour helpers that need no shared state are local functions after the main function
+  (`partnerPx`, `pdOfCol`, `pairDistItems`, `calSrcText`);
+- the Pairs tab is in its own file (and has since left the app, §7.4).
+
+The limit counts nested functions, not lines: about 327 fit, and local functions after the main
+function's `end` do not count. After D the app had 322 (room for about 5). The Engagement tab then
+moved to `tool3_contactsites/app/spt_engage_tab.m`, taking 13 with it (and `engKeyItems`, now its
+`keyItems`). The app has 309, and 18 more fit.
+
+Where stage E goes was decided next: see §7.4.
+
+**Not in D, deliberately:**
+- the Dwell tab's own animation (above);
+- a picker that writes `channel_registration.json` from RingTIRF logs: record it with
+  `spt_channel_registration('fromLog', ...)` for now;
+- the per-colour edited dt noted under stage A.
+
+### 7.4 The dcSPT tool (2026-12-05)
+
+The decision: dcSPT is a tool of its own in the suite. After Tool 3's build a project goes to one
+of two Tool 4s: Contact sites (`run_contactsites`), for one tracked colour against organelle masks,
+or dcSPT (`run_twocolour`), for two tracked colours of the same cells.
+
+- **Its own window,** `tool3_dcspt/app/spt_dcspt_app.m`, not a mode of `spt_analyze_app`. That
+  file is near the limit of what MATLAB can parse (§7.3), and stage E's code goes here instead.
+- **Tabs:** Experiment (the shared panel), Pairs (`spt_pairs_tab`, moved here from Tool 3; no
+  mode of `spt_analyze_app` shows it now) and, since stage E, dcSPT files (§7.5).
+- **Launcher:** `run_twocolour`, not `run_dcspt`. dcSPT's own launcher is `run_dcspt.m`, and with
+  both toolkits on the path one would hide the other.
+- **Which build:** opening a project reads its active build (`cs_active_trackstruct`, which Tool 3
+  sets). The Build list offers the project's other builds; choosing one reads it in this window
+  only. The tool reads builds and never writes them, so it does not change the active build. ↻
+  reads the build again after Tool 3 rebuilds it.
+- **What moved** to `tool3_dcspt/1_pair_analyses/`: `spt_pair_spots` and the seven analyses (§7.2),
+  with their four ported tests (`tool3_dcspt/tests`).
+- **What stayed** in `tool2_analyze/6_two_colour/`: the clock, the registration record, the partner
+  distance, the build's pairing, `spt_pair_cells`, `spt_pair_keys` and the overlay in the players.
+  The build and Tools 2–4 use them.
+- **Tests:** `spt_split_smoke` checks that the window opens Experiment | Pairs (| dcSPT files, since
+  stage E), and that no mode of
+  the analysis app has Pairs. Section 7 of `spt_two_colour_ui_smoke` opens the window on a project,
+  checks it read the active build, and drives the Pairs tab from there. `spt_run_tests('dcspt')`
+  runs the folder's own tests.
+
+Stage E was built in this tool next: see §7.5.
+
+### 7.5 Stage E as built (2026-12-05)
+
+A dcSPT project already is an SPTinMatlab project. dcSPT's `dc_sptin` writes each colour as a cell
+of its own (`tracks/<cell>_c1_*`, `tracks/<cell>_c2_*`), in this pipeline's columns plus four of
+its own (BACKGROUND, CELL_TRACK_ID, TIMEPOINT, PAGE), with the XML root naming the colour and its
+pages. Tools 2 and 3 already curated and built such a project as it is. Stage E adds what was
+missing around that, in the dcSPT tool.
+
+- **dcSPT's names pair.** `spt_pair_cells` reads `<cell>_<key>` (one underscore, the key at the
+  end of the name) as well as `<cell>__<key>`; a double underscore anywhere wins. The key is the
+  colour the XML root names, so a cell called `A_2` is `A_2_c1` + `A_2_c2`, not `A` + `2_c1`.
+  `spt_pair_cells('split', name, key)` gives the cell and the separator. Curate's partner lookup
+  (`track_viewer`, `load_partner`) uses it. With one underscore it keeps only the files whose own
+  colour splits to the same cell, so `<cell>_*` does not pick up cell `<cell>_2`.
+- **Reading a project:** `spt_dcspt_project('read', proj)`. It says whether the folder is dcSPT's
+  (`experiment_dc.mat`, or settings files carrying `dcspt.cell`). It lists the cells and their
+  colours, which colours are curated, which cells have a registration recorded, and the active
+  build. An older project's `curate/tracks/` is read too.
+- **The clock check:** `spt_dcspt_project('clock', proj, Tracks)`. This pipeline works out each
+  frame's acquisition timepoint from the colour's pages (`frameStride`, `frameOffset`;
+  `spt_pair_clock`). dcSPT read it from the stack's slice labels and wrote it as TIMEPOINT. The check
+  compares the two at every tracked localization of each cell. They must differ by one number,
+  normally 1, because TIMEPOINT is 1-based. Where they do not, it says so cell by cell, and the tab
+  refuses to write. That can happen because dcSPT writes one `frameInterval` for both colours, and
+  the page rule needs one per colour when a colour is subsampled.
+- **dcSPT's TrackStruct:** `spt_dcspt_trackstruct(Tracks, proj, opts)`. It writes dcSPT's
+  `dc_trackstruct` layout from a build, with dcSPT's fields in dcSPT's order:
+  - one element per two-colour cell, colour 1's tracks first;
+  - `isCh2`, `channel` and `channelKeys` say which colour each track is;
+  - `trackIDs` holds each track's TRACK_ID in its colour's file, and `cellTrackIDs` the ids the
+    Pairs tab uses;
+  - the frame column is the shared timepoint (dcSPT's TIMEPOINT − 1);
+  - positions are registered when a registration is recorded.
+
+  The kinematics are TrackImporter_direct's, as dcSPT's own are. A cell with no registration
+  recorded is left out unless "assume registered" is ticked, and the file's `about` says which.
+  `'write'` saves `analysis/dual/TrackStruct_dual.mat`. It goes in a subfolder because this
+  pipeline takes any `.mat` in `analysis/` that holds `Tracks` for a build.
+- **The dcSPT files tab** (`spt_dcspt_files_tab`), the tool's third tab, shows what the project
+  holds and the clock per cell. It has the "assume registered" box and *Write TrackStruct_dual.mat*.
+  Writing checks the clock again on the build in use.
+- **Test:** `tool3_dcspt/tests/spt_dcspt_files_smoke`. It writes a synthetic project in dcSPT's
+  layout (interleaved, stride 2), then checks that:
+  - the project builds as it is, and the cells pair, including one whose name has an underscore;
+  - read and clock work, and a shifted TIMEPOINT is caught at exactly the shifted spots;
+  - the TrackStruct matches the CSVs and the build, field by field, with and without a registration;
+  - dcSPT's own `dc_trackstruct` gives the same tracks from the same files, when dcSPT is beside
+    the repository or at `DCSPT_ROOT`;
+  - the window refuses to write while a clock disagrees, then writes.
+- **Checked on real data (not part of the suite):** one cell of a dcSPT project, two stacks of
+  4,000 frames. The clock agreed at all 9,910 tracked localizations. All 256 tracks matched dcSPT's
+  `dc_trackstruct`: positions to 2e-15 µm, MSD to 7e-15 relative. allSpots held the same 218,804
+  detections.
+- **Not done:**
+  - `experiment_dc.mat` is read only for its presence. The clock check uses the CSVs' TIMEPOINT,
+    not dcSPT's channel map.
+  - dcSPT reading this pipeline's `<cell>__<key>` projects is dcSPT's side.

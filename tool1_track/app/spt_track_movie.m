@@ -16,6 +16,10 @@ function ctl = spt_track_movie(parent)
 % pxUm (else read from the movie) and outDir (where Save noise-reduced writes; else the movie's folder).
 % Optional segEvery: how many SPT frames share one ER/mito page (spt_frames_per_mask_page); frame t
 % then shows mask page ceil(t/segEvery). Absent = 1, one page per frame, as before.
+% Optional partner: the cell's OTHER colour, already placed in this movie (spt_pair_partner /
+% spt_pair_overlay): .x .y (1-based px of this movie), .frame (THIS colour's 0-based frame at the same
+% timepoint, NaN where it has none), .trackId, .key (its name, for the checkbox) and .text (what was
+% done to place it, for the tooltip). Drawn as open circles with short trails, under its own toggle.
 % x/y/frame should hold EVERY detection of the cell, not only the played tracks: the noise-reduced
 % view keeps each frame only round that frame's detections. A caller whose R holds only the played
 % tracks (Tools 3 and 4 do: they work from a build) can add R.detFcn, a function returning every
@@ -35,8 +39,11 @@ function ctl = spt_track_movie(parent)
 R = []; sel = []; S = struct('x',{},'y',{},'f',{}); K = 0;
 loadGen = 0;   % a load that is superseded mid-flight aborts rather than half-applying — see load_
 f0 = 1; f1 = 1; cur = 1; nfr = 1; lo = 0; hi = 1; cols = lines(8);   % nfr = true movie length (promoted from load_ so draw()/seek() can see it)
+TBm = spt_time_base('default');   % which pages are this colour's frames (R.frameStride / R.frameOffset)
 haveEr = false; haveMi = false; erFg = 1; miFg = 1; erNfr = 0; miNfr = 0;
 erCol = [0.15 0.9 0.35]; erA = 0.28; miCol = [1 0.25 0.75]; miA = 0.42;
+PT = struct('x',[],'y',[],'f',[],'id',[]); havePt = false; ptCol = [0.10 0.85 1.00]; PT_TRAIL = 10;   % the other colour
+hPt = gobjects(0); hPtTrail = gobjects(0);
 tmr = []; playing = false; inDraw = false; frameFcn = [];   % inDraw: see draw() — its own drawnow can re-enter it
 hImg = []; hTrail = gobjects(0); hHead = gobjects(0); hCS = gobjects(0);
 zoomBox = []; imgH = 1; imgW = 1;   % zoomBox = [xlo xhi ylo yhi] px framing the CS + played tracks
@@ -49,7 +56,7 @@ infoP = [];                                                              % the m
 g  = uigridlayout(parent, [3 1], 'RowHeight', {'1x', 34, 30}, 'Padding', [0 0 0 0], 'RowSpacing', 4);
 ax = uiaxes(g); ax.Toolbar.Visible = 'on'; title(ax, 'run or pick a cell, then Play random tracks');   % toolbar on → pan/zoom/home for manual zoom-out
 spt_axes_policy(ax);   % timer-driven redraw + hover data tip = a listener holding a deleted handle
-cr = uigridlayout(g, [1 10], 'ColumnWidth', {84, '1x', 86, 48, 52, 40, 46, 40, 92, 'fit'}, 'Padding', [0 0 0 0], 'ColumnSpacing', 6);
+cr = uigridlayout(g, [1 11], 'ColumnWidth', {84, '1x', 86, 48, 52, 40, 46, 40, 60, 92, 'fit'}, 'Padding', [0 0 0 0], 'ColumnSpacing', 6);
 btnP  = uibutton(cr, 'Text', '▶ Play', 'ButtonPushedFcn', @(s,e) toggle());
 sld   = uislider(cr, 'Limits', [1 2], 'Value', 1, 'MajorTicks', [], 'ValueChangedFcn', @(s,e) seek(round(s.Value)));
 lblF  = uilabel(cr, 'Text', '', 'HorizontalAlignment', 'center');
@@ -59,6 +66,8 @@ chkZ  = uicheckbox(cr, 'Text', 'zoom', 'Value', true, 'ValueChangedFcn', @(s,e) 
 chkER = uicheckbox(cr, 'Text', 'ER',   'Value', false, 'Enable', 'off', 'ValueChangedFcn', @(s,e) draw(), 'FontColor', [0.10 0.55 0.20]);
 chkMi = uicheckbox(cr, 'Text', 'mito', 'Value', false, 'Enable', 'off', 'ValueChangedFcn', @(s,e) draw(), 'FontColor', [0.80 0.15 0.55]);
 chkCS = uicheckbox(cr, 'Text', 'CS',   'Value', false, 'Enable', 'off', 'ValueChangedFcn', @(s,e) draw(), 'FontColor', [0.80 0.62 0.05]);
+chkPt = uicheckbox(cr, 'Text', 'other', 'Value', true, 'Enable', 'off', 'ValueChangedFcn', @(s,e) draw(), 'FontColor', [0.05 0.55 0.70], ...
+                   'Tooltip', 'The cell''s other colour, at the same timepoint and in this movie''s coordinates. Off: this cell has one colour.');
 btnS  = uibutton(cr, 'Text', 'Save video…', 'Enable', 'off', 'ButtonPushedFcn', @(s,e) saveVid());
 uilabel(cr, 'Text', '');   % spacer
 cr2 = uigridlayout(g, [1 9], 'ColumnWidth', {'fit', 200, 'fit', 84, 'fit', 84, 56, '1x', 'fit'}, ...
@@ -109,7 +118,13 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
             if ~isempty(r), f0 = min(f0, S(j).f(1)); f1 = max(f1, S(j).f(end)); end
         end
         if ~isfinite(f0), clearView(); return; end
-        info = imfinfo(R.sptPath); nfr = numel(info); f0 = max(1, f0); f1 = min(nfr, f1);
+        % The frames are this colour's: for one colour of an interleaved stack (R.frameStride,
+        % R.frameOffset) frame f is page offset + 1 + (f-1) x stride, and the movie holds fewer frames
+        % than pages. Reading page f drew the other colour behind every track.
+        TBm = spt_time_base('from', R);
+        info = imfinfo(R.sptPath);
+        nfr = max(1, numel((TBm.frameOffset + 1) : TBm.frameStride : numel(info)));
+        f0 = max(1, f0); f1 = min(nfr, f1);
         imgH = info(1).Height; imgW = info(1).Width;
         prepareNR(info);                    % every detection by page, the pixel size, the camera offset
         computeZoomBox();                   % before the levels: Auto looks at what is in view
@@ -140,6 +155,7 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         if haveCS
             hCS = plot(ax, R.csPolyPx(:,1), R.csPolyPx(:,2), '-', 'Color', [1 0.9 0.15], 'LineWidth', 1.6, 'Visible', onoff_(chkCS.Value));
         end
+        setPartner();                           % the other colour, if R carries it
         if myGen ~= loadGen, return; end        % a newer load already owns the player
         chkCS.Enable = onoff_(haveCS); if ~haveCS, chkCS.Value = false; end
         hold(ax, 'off');
@@ -147,9 +163,10 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         % not say which of the cell's hundreds it is, and that is the thing being looked at.
         lbl = char(R.base);
         if isfield(R,'trackLabel') && ~isempty(R.trackLabel)
-            title(ax, sprintf('%s · %s — span %d–%d of %d frames', char(R.trackLabel), lbl, f0, f1, nfr));
+            title(ax, sprintf('%s · %s — span %d–%d of %d frames', char(R.trackLabel), lbl, f0, f1, nfr), 'Interpreter', 'none');
         else
-            title(ax, sprintf('%s — %d tracks · track span %d–%d of %d frames', lbl, K, f0, f1, nfr));
+            % 'none': a two-colour cell is named cellA__ch2, and TeX reads '__' as broken subscripts.
+            title(ax, sprintf('%s — %d tracks · track span %d–%d of %d frames', lbl, K, f0, f1, nfr), 'Interpreter', 'none');
         end
         % ORDER MATTERS. tick() bails out and STOPS the timer when ~playing (that is what keeps it
         % from drawing into graphics a teardown has deleted). A timer with StartDelay 0 fires its
@@ -197,6 +214,7 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         stopT(); playing = false;
         cla(ax); title(ax, 'run or pick a cell, then Play random tracks'); hCS = gobjects(0); zoomBox = [];
         btnS.Enable = 'off'; btnNR.Enable = 'off'; chkER.Enable = 'off'; chkMi.Enable = 'off'; chkCS.Enable = 'off';
+        chkPt.Enable = 'off'; havePt = false; hPt = gobjects(0); hPtTrail = gobjects(0);
         lblF.Text = ''; playing = false; btnP.Text = '▶ Play';
     end
 
@@ -258,6 +276,7 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
             else,           set(hHead(j), 'XData', S(j).x(he), 'YData', S(j).y(he)); end
         end
         if ~isempty(hCS) && all(isvalid(hCS)), set(hCS, 'Visible', onoff_(chkCS.Value)); end   % static CS outline toggle
+        drawPartner(showTrail);
         lblF.Text = sprintf('frame %d/%d', cur, nfr);
         % TELL WHOEVER ASKED which frame is on screen. The whole-cell panel beside this one draws the
         % same organelle masks and has no way to know the movie moved, so it sat on one page while
@@ -267,6 +286,50 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
             try, frameFcn(cur); catch, end
         end
         drawnow limitrate;
+    end
+
+    function setPartner()
+        % The other colour, from R.partner: sorted by track and frame so a trail is one polyline with
+        % a NaN between tracks. Two line objects whatever the count, so playback stays cheap.
+        havePt = false; PT = struct('x',[],'y',[],'f',[],'id',[]); hPt = gobjects(0); hPtTrail = gobjects(0);
+        if isfield(R,'partner') && isstruct(R.partner) && isfield(R.partner,'x') && ~isempty(R.partner.x)
+            P = R.partner;
+            f = double(P.frame(:)) + 1; ok = isfinite(f) & isfinite(P.x(:)) & isfinite(P.y(:));
+            id = zeros(size(f)); if isfield(P,'trackId'), id = double(P.trackId(:)); end
+            [~, o] = sortrows([id(ok) f(ok)]);
+            xs = P.x(ok); ys = P.y(ok); fs = f(ok); is = id(ok);
+            PT = struct('x', xs(o), 'y', ys(o), 'f', fs(o), 'id', is(o));
+            havePt = ~isempty(PT.f);
+        end
+        if havePt
+            hPtTrail = plot(ax, nan, nan, '-', 'Color', [ptCol 0.6], 'LineWidth', 0.9, 'HitTest', 'off');
+            hPt = plot(ax, nan, nan, 'o', 'MarkerEdgeColor', ptCol, 'MarkerFaceColor', 'none', ...
+                'MarkerSize', 7, 'LineWidth', 1.4, 'HitTest', 'off');
+            key = 'other'; if isfield(R.partner,'key') && ~isempty(R.partner.key), key = char(R.partner.key); end
+            chkPt.Text = key;
+            if isfield(R.partner,'text'), chkPt.Tooltip = char(R.partner.text); end
+        else
+            chkPt.Text = 'other';
+        end
+        chkPt.Enable = onoff_(havePt);
+    end
+
+    function drawPartner(showTrail)
+        % The other colour at this frame (open circles), and where each of those tracks was over the
+        % last PT_TRAIL frames when trails are on.
+        if ~havePt || isempty(hPt) || ~isvalid(hPt), return; end
+        if ~chkPt.Value
+            set(hPt, 'XData', nan, 'YData', nan); set(hPtTrail, 'XData', nan, 'YData', nan); return
+        end
+        now_ = PT.f == cur;
+        set(hPt, 'XData', PT.x(now_), 'YData', PT.y(now_));
+        if showTrail
+            r = find(PT.f <= cur & PT.f > cur - PT_TRAIL & ismember(PT.id, PT.id(now_)));
+            [xx, yy] = breakAt_(PT.x(r), PT.y(r), PT.id(r));
+            set(hPtTrail, 'XData', xx, 'YData', yy);
+        else
+            set(hPtTrail, 'XData', nan, 'YData', nan);
+        end
     end
 
     function setFrameFcn(h)
@@ -282,11 +345,12 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
         ok = false;
         if isempty(hImg) || ~all(isvalid(hImg)), return; end
         if isempty(ax)   || ~all(isvalid(ax)),   return; end
-        for h = [chkT, chkCS, lblF, sld]
+        for h = [chkT, chkCS, chkPt, lblF, sld]
             if isempty(h) || ~isgraphics(h), return; end
         end
         if ~isempty(hTrail) && ~all(isvalid(hTrail)), return; end
         if ~isempty(hHead)  && ~all(isvalid(hHead)),  return; end
+        if havePt && (isempty(hPt) || ~all(isvalid(hPt)) || ~all(isvalid(hPtTrail))), return; end
         ok = true;
     end
 
@@ -387,10 +451,12 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
     end
 
     function I = readPage(fr)
-        % One page as double. With the page index from load_ a read does not rescan the whole file,
-        % which on a movie of thousands of pages is most of the cost of a frame.
-        if ~isempty(infoP), I = double(imread(R.sptPath, fr, 'Info', infoP));
-        else,               I = double(imread(R.sptPath, fr)); end
+        % Frame fr (1-based) as double, from its page of the stack (spt_time_base). With the page
+        % index from load_ a read does not rescan the whole file, which on a movie of thousands of
+        % pages is most of the cost of a frame.
+        pg = spt_time_base('page', TBm, fr - 1);
+        if ~isempty(infoP), I = double(imread(R.sptPath, pg, 'Info', infoP));
+        else,               I = double(imread(R.sptPath, pg)); end
     end
 
     function v = getLevels(), v = [lo hi]; end
@@ -434,7 +500,10 @@ ctl = struct('load', @load_, 'stop', @stopAll, 'axes', ax, 'saveVideo', @saveVid
                    'progressFcn', @(i, n) setBtn(sprintf('Saving %d/%d…', i, n)));
         try
             ensureDets();                    % every detection of the cell, not only the played tracks
-            res = spt_noise_reduction(R.sptPath, struct('frame', detPg - 1, 'x', detX, 'y', detY), o);
+            % spt_noise_reduction works page by page over the whole stack: give it each detection's
+            % page (0-based), which for one colour of an interleaved stack is not its frame.
+            pg0 = spt_time_base('page', TBm, detPg - 1) - 1;
+            res = spt_noise_reduction(R.sptPath, struct('frame', pg0, 'x', detX, 'y', detY), o);
             msg = sprintf('Saved %s\nand %s\n(white level %.4g; settings in %s)', res.outTif, res.previewFile, ...
                           res.white, res.settingsFile);
             okS = true;
@@ -562,3 +631,13 @@ fg = spt_seg_fg_label(segPath);
 end
 
 function s = onoff_(tf), if tf, s = 'on'; else, s = 'off'; end, end
+
+function [xx, yy] = breakAt_(x, y, id)
+% One polyline for many tracks: a NaN wherever the track changes.
+x = x(:); y = y(:); id = id(:);
+if isempty(x), xx = nan; yy = nan; return; end
+brk = [false; diff(id) ~= 0];
+pos = (1:numel(x))' + cumsum(brk);
+xx = nan(numel(x) + nnz(brk), 1); yy = xx;
+xx(pos) = x; yy(pos) = y;
+end

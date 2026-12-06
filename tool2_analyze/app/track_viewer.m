@@ -38,6 +38,7 @@ S.batchDlg = [];         % the batch filter's progress bar while it runs
 S.file_list      = {};   % {xml_path, csv_path, base_name, builtin_xml_path}
 S.current_file   = 0;
 S.frame_interval = 1;
+S.timeBase       = spt_time_base('default');   % this cell's pages and time origin (spt_time_base)
 S.loaded         = false;
 S.kept_ids       = [];
 S.pixUmFcn       = [];   % @() project pixel size (host-supplied); [] = only the movie can say
@@ -110,6 +111,10 @@ end
 S.spt_img=[]; S.spt_path=''; S.spt_nfr=0; S.spt_fg=[]; S.spt_isMask=false; S.spt_hi=[]; S.spt_lo=[];  % raw SPT movie (selected-track background)
 S.nr_off=[]; S.nr_white=[];   % noise-reduced view: the camera offset, and one white level for the movie
 S.ovH_sp = [];   % overview overlay image handle (retinted per frame during playback)
+% The cell's OTHER colour (spt_pair_overlay): its tracked spots at this colour's frame for the same
+% timepoint, in this colour's coordinates, sorted by track then frame. [] for a one-colour cell.
+S.partner = []; S.partnerWhy = ''; S.partnerLines = [];
+PT_COL = [0.10 0.80 0.95];   % drawn in cyan, apart from this colour's grey rings and gold track
 % What Tool 1 actually ran with, read from <base>_settings.txt. These are RECORDS, not settings:
 % the panel shows them and nothing here can change them. They still DRIVE two things — the
 % mislinkage step floor (link_um) and the jump gate (max_gap_um) — which is the point: those gates
@@ -266,6 +271,14 @@ c.tr_zoom = uidropdown(lg,'Items',{'track','2x wider','4x wider','whole cell'},'
                '"track" frames the track (or the selected link) as before.'], ...
     'ValueChangedFcn',@(~,~) refreshTraj());
 c.tr_zoom.Layout.Row=row; c.tr_zoom.Layout.Column=2;
+% -- the other colour of a two-colour cell (<cell>__<key>), drawn beside this one --
+row=row+1;
+c.pt_chk = uicheckbox(lg,'Text','Other colour','Value',true,'Enable','off','FontSize',9, ...
+    'Tooltip','This cell has one colour.', ...
+    'ValueChangedFcn',@(~,~) on_partner_toggle());
+c.pt_chk.Layout.Row=row; c.pt_chk.Layout.Column=1;
+c.pt_lbl = uilabel(lg,'Text','—','FontSize',8,'FontColor',[0.3 0.3 0.3]);
+c.pt_lbl.Layout.Row=row; c.pt_lbl.Layout.Column=2;
 row=row+1;
 c.ov_lbl = uilabel(lg,'Text','Overlay: resolving from the Experiment tab folders…',...
     'FontSize',8,'WordWrap','on','FontColor',[0.3 0.3 0.3]);
@@ -815,6 +828,7 @@ end
             'sel',S.selected_id, 'mkeep',S.manual_keep(:)', 'mrej',S.manual_reject(:)', ...
             'playing',S.playing, 'nCuts',numel(S.cuts), ...
             'frame',S.current_frame, 'playRange',S.playRange, 'linkLoop',S.linkLoop));
+        setappdata(fig,'tv_partner', struct('O', S.partner, 'why', S.partnerWhy));
         % Link-cut hooks (spt_linkcut_smoke). The spot table is the only place the split is visible
         % before export, and do_cut is what a click on the strip ends up calling — a headless test has
         % no way to click an axes, so it invokes the same entry point the UI does.
@@ -1007,22 +1021,13 @@ end
         fi_val = str2double(root.getAttribute('frameInterval'));
         if isnan(fi_val)||fi_val==0, fi_val=1; end
         S.frame_interval = fi_val;
+        % Which pages of the movie this colour is, and when its first frame was: read from this
+        % file's root, or Tool 1's raw XML / settings when an older file does not carry them.
+        S.timeBase = spt_time_base('resolve', xml_path);
+        if ~(isfinite(S.timeBase.dt_s) && S.timeBase.dt_s > 0), S.timeBase.dt_s = fi_val; end
 
-        tnodes = xdoc.getElementsByTagName('Track');
-        n_tr   = tnodes.getLength();
-        if n_tr==0, c.status.Text='No tracks in XML.'; return, end
-
-        tids=[]; sids=[];
-        for ti=0:n_tr-1
-            tn  = tnodes.item(ti);
-            tid = str2double(tn.getAttribute('TRACK_ID'));
-            sn  = tn.getElementsByTagName('Spot');
-            for si=0:sn.getLength()-1
-                tids(end+1,1)=tid;
-                sids(end+1,1)=str2double(sn.item(si).getAttribute('SPOT_ID'));
-            end
-        end
-        tdf = table(tids,sids,'VariableNames',{'TRACK_ID','SPOT_ID'});
+        tdf = xml_track_spots(xdoc);
+        if isempty(tdf), c.status.Text='No tracks in XML.'; return, end
 
         % Join
         spots_t = outerjoin(tdf,spots_j,'Keys','SPOT_ID','MergeKeys',true,'Type','left');
@@ -1080,12 +1085,110 @@ end
         clog('LOAD %s · %d tracks · %d spots%s', base_name, n_t, height(spots_t), ...
             tern_(nman>0, sprintf(' · restored %d manual override%s', nman, tern_(nman==1,'','s')), ''));
 
+        load_partner(base_name, xml_path, csv_path);   % the cell's other colour, if it has one
+
         update_histograms();
         updateFilterLabels();
         refresh_thresh_labels();   % show each percentile's threshold value for THIS file
         refresh_toggle_btn();
         publish_state();
         do_reshuffle();
+    end
+
+    % ---- the cell's other colour ---------------------------------------------
+    function load_partner(base, xml_path, csv_path)
+        % A two-colour cell is curated one colour at a time, but whether a track is real is often
+        % clearest against the other colour. This finds the other colour by name (<cell>__<key>, or
+        % a dcSPT project's <cell>_<key>; the key from this colour's time base; spt_pair_cells
+        % 'split' is the rule) in the same folder with the same file suffixes, and
+        % places its tracked spots in THIS colour's movie with spt_pair_overlay: at this colour's
+        % frame for the same timepoint, moved by the project's registration record into this
+        % colour's coordinates. It is for looking only and changes nothing about the curation.
+        S.partner = []; S.partnerLines = []; S.partnerWhy = 'This cell has one colour.';
+        try
+            key = lower(char(S.timeBase.channel));
+            [cellName, sep] = spt_pair_cells('split', base, key);
+            if isempty(cellName), set_partner_ui(); return; end
+            [folder, xn, xe] = fileparts(xml_path); xmlSfx = [xn xe]; xmlSfx = xmlSfx(numel(base)+1:end);
+            [~, cn, ce] = fileparts(csv_path);     csvSfx = [cn ce]; csvSfx = csvSfx(numel(base)+1:end);
+            d = dir(fullfile(folder, [cellName sep '*' xmlSfx]));
+            others = regexprep({d.name}, [regexptranslate('escape', xmlSfx) '$'], '');
+            others = sort(others(~strcmp(others, base) & ~contains(others, 'builtin')));
+            if strcmp(sep, '_')                      % <cell>_* also matches cell <cell>_2's colours:
+                keep = false(size(others));          % keep the names that are colours of THIS cell
+                for jo = 1:numel(others)             % not q: q is the outer function's, shared here
+                    try, TBq = spt_time_base('read', fullfile(folder, [others{jo} xmlSfx])); kq = TBq.channel; catch, kq = ''; end
+                    keep(jo) = strcmp(spt_pair_cells('split', others{jo}, kq), cellName);
+                end
+                others = others(keep);
+            end
+            if isempty(others)
+                S.partnerWhy = sprintf('No other colour of %s in this folder.', cellName); set_partner_ui(); return
+            end
+            ob = others{1};
+            oCsv = fullfile(folder, [ob csvSfx]); oXml = fullfile(folder, [ob xmlSfx]);
+            if ~isfile(oCsv)
+                S.partnerWhy = sprintf('%s has no %s.', ob, csvSfx); set_partner_ui(); return
+            end
+            TBo = spt_time_base('resolve', oXml);
+            if isempty(TBo.channel), TBo.channel = ob(numel(cellName)+numel(sep)+1:end); end
+            sp = readtable(oCsv, 'TextType', 'string');
+            if ismember('TRACK_ID', sp.Properties.VariableNames)
+                tid = double(sp.TRACK_ID);           % blank for an untracked detection
+            else                                     % an older file: membership from the XML
+                tdf = xml_track_spots(xmlread(oXml));
+                [hit, w] = ismember(double(sp.SPOT_ID), tdf.SPOT_ID);
+                tid = NaN(height(sp), 1); tid(hit) = tdf.TRACK_ID(w(hit));
+            end
+            ok = isfinite(tid) & isfinite(double(sp.FRAME));
+            P = struct('frame', double(sp.FRAME(ok)), 'x', double(sp.X_um(ok)), 'y', double(sp.Y_um(ok)), ...
+                'trackId', tid(ok));
+            reg = [];
+            try
+                R = spt_channel_registration('load', folder);    % <project>/tracks: it also reads the project
+                reg = spt_channel_registration('get', R, cellName);
+            catch
+            end
+            O = spt_pair_overlay(S.timeBase, TBo, P, reg);
+            if ~O.ok, S.partnerWhy = O.text; set_partner_ui(); return; end
+            keep = isfinite(O.frame);
+            [~, o] = sortrows([O.trackId(keep) O.frame(keep)]);
+            for fn = {'frame','tp','x','y','trackId'}
+                v = O.(fn{1})(keep); O.(fn{1}) = v(o);
+            end
+            O.file = ob;
+            S.partner = O; S.partnerWhy = O.text;
+            [xx, yy] = pt_polyline(O.x, O.y, O.trackId);
+            S.partnerLines = [xx yy];
+            clog('   other colour: %s, %d tracked spots placed (%s).', ob, numel(O.x), ...
+                tern_(O.registered, 'registered', 'NOT registered'));
+        catch ME
+            S.partner = []; S.partnerWhy = ['The other colour could not be read: ' ME.message];
+        end
+        set_partner_ui();
+    end
+
+    function set_partner_ui()
+        if ~isfield(c,'pt_chk') || ~isgraphics(c.pt_chk), return, end
+        on = ~isempty(S.partner);
+        c.pt_chk.Enable = tern_(on, 'on', 'off');
+        c.pt_chk.Tooltip = S.partnerWhy;
+        if on
+            c.pt_chk.Text = sprintf('Other: %s', S.partner.key);
+            c.pt_lbl.Text = tern_(S.partner.registered, 'registered', 'NOT registered');
+            c.pt_lbl.FontColor = tern_(S.partner.registered, [0.2 0.45 0.25], [0.75 0.35 0.05]);
+        else
+            c.pt_chk.Text = 'Other colour'; c.pt_lbl.Text = '—'; c.pt_lbl.FontColor = [0.3 0.3 0.3];
+        end
+        c.pt_lbl.Tooltip = S.partnerWhy;
+    end
+
+    function tf = pt_on()
+        tf = ~isempty(S.partner) && isfield(c,'pt_chk') && isgraphics(c.pt_chk) && c.pt_chk.Value;
+    end
+
+    function on_partner_toggle()
+        update_spatial(); refreshTraj();
     end
 
     % ---- Metric computation (shared: load + batch + param change) -----------
@@ -1498,6 +1601,10 @@ end
             plot(ax_sp,r2.X_um,r2.Y_um,'-','Color',[col 0.55],...
                 'LineWidth',0.5,'HitTest','off');
         end
+        if pt_on() && ~isempty(S.partnerLines)          % the other colour's tracks, in cyan
+            plot(ax_sp,S.partnerLines(:,1),S.partnerLines(:,2),'-','Color',[PT_COL 0.45], ...
+                'LineWidth',0.5,'HitTest','off');
+        end
         if ~isempty(S.selected_id)
             r2=S.spots_t(S.spots_t.TRACK_ID==S.selected_id,:);
             plot(ax_sp,r2.X_um,r2.Y_um,'-','Color',[1 0.84 0],...
@@ -1547,8 +1654,14 @@ end
             % raw SPT movie is the thing the frames number, so it always reads page frame+1. Reading
             % it at ceil((frame+1)/k) drew frame 742 of a 2:1 spt12 project from page 372, a moment
             % 3.7 s earlier, behind a track that was correct (spt_mask_pages_smoke, part E).
-            k = S.maskK; if strcmp(kind,'spt'), k = 1; end
-            fi = min(max(ceil((round(frame)+1)/k),1), nfr);
+            % A colour of an interleaved stack is every stride-th page from its offset, so its frame f
+            % is page offset + 1 + f x stride: frame + 1 drew the OTHER colour's page behind it.
+            k = S.maskK;
+            if strcmp(kind,'spt')
+                fi = min(max(spt_time_base('page', S.timeBase, frame),1), nfr);
+            else
+                fi = min(max(ceil((round(frame)+1)/k),1), nfr);
+            end
             try
                 raw = imread(p, fi);
                 if isMask && ~isempty(fg), img=double(raw==fg); else, img=double(raw); end
@@ -1976,6 +2089,30 @@ end
             draw_circle(x,y,ring,eCol,':', 0.6, []);     % link / confusion ring
         end
 
+        % The other colour at the same timepoint: open cyan circles of the emitter radius, and where
+        % each of those tracks was over the last 10 frames. When that colour has no frame at this
+        % timepoint the title says so, so an empty field is not read as "nothing there".
+        ptTxt = '';
+        if pt_on()
+            Op = S.partner;
+            inWin = Op.x >= xl(1) & Op.x <= xl(2) & Op.y >= yl(1) & Op.y <= yl(2);
+            now_ = Op.frame == f & inWin;
+            r = find(ismember(Op.trackId, Op.trackId(now_)) & Op.frame <= f & Op.frame > f - 10);
+            if numel(r) >= 2
+                [xx, yy] = pt_polyline(Op.x(r), Op.y(r), Op.trackId(r));
+                plot(ax_tr, xx, yy, '-', 'Color', [PT_COL 0.7], 'LineWidth', 1.0, 'HitTest', 'off');
+            end
+            for kp = find(now_)'
+                draw_circle(Op.x(kp), Op.y(kp), er, PT_COL, '-', 1.3, []);
+            end
+            [imaged_, ~] = spt_pair_clock('imaged', Op.clock, 2, spt_pair_clock('tp', Op.clock, 1, f));
+            if imaged_
+                ptTxt = sprintf('   %s: %d here', Op.key, nnz(now_));
+            else
+                ptTxt = sprintf('   %s not imaged at this timepoint', Op.key);
+            end
+        end
+
         past=sel(sel.FRAME<=f,:); future=sel(sel.FRAME>=f,:);
         if height(future)>=2
             plot(ax_tr,future.X_um,future.Y_um,'--',...
@@ -2008,8 +2145,8 @@ end
 
         axis(ax_tr,'equal');          % keep circles round (X and Y both in um)
         xlim(ax_tr,xl); ylim(ax_tr,yl);
-        title(ax_tr,sprintf('Track %d  t=%.3fs  f=%d   [emitter r=%.2f, ring=%.2f um]%s',...
-            S.selected_id,f*S.frame_interval,f,er,ring,cutTxt),'FontSize',9);
+        title(ax_tr,sprintf('Track %d  t=%.3fs  f=%d   [emitter r=%.2f, ring=%.2f um]%s%s',...
+            S.selected_id,f*S.frame_interval,f,er,ring,cutTxt,ptTxt),'FontSize',9,'Interpreter','none');
         drawnow limitrate;
     end
 
@@ -2635,18 +2772,24 @@ end
         xdoc = S.xml_doc; root = xdoc.getDocumentElement();
         fid = fopen(fullfile(out_dir,[base_name '_tracks_' S.exportSuffix '.xml']),'w');
         fprintf(fid,'<?xml version="1.0" encoding="UTF-8"?>\n');
-        fprintf(fid,'<Tracks nTracks="%d" frameInterval="%s" spaceUnit="%s" timeUnit="%s">\n',...
+        % The input's pages and time origin go on the curated root too, and each spot keeps the time
+        % Tool 1 wrote for it (T_s): FRAME x dt put a colour that started one page late back at t = 0.
+        fprintf(fid,'<Tracks nTracks="%d" frameInterval="%s" spaceUnit="%s" timeUnit="%s"%s>\n',...
             numel(good_ids),...
             char(root.getAttribute('frameInterval')),...
             char(root.getAttribute('spaceUnit')),...
-            char(root.getAttribute('timeUnit')));
+            char(root.getAttribute('timeUnit')),...
+            spt_time_base('attrs', S.timeBase));
+        hasTs = ismember('T_s', S.spots_t.Properties.VariableNames);
         for gi = 1:numel(good_ids)
             tr = sortrows(S.spots_t(S.spots_t.TRACK_ID==good_ids(gi),:),'FRAME');
             if height(tr)==0, continue, end
+            tt = spt_time_base('time', S.timeBase, double(tr.FRAME));
+            if hasTs, ts = double(tr.T_s); tt(isfinite(ts)) = ts(isfinite(ts)); end
             fprintf(fid,'  <Track TRACK_ID="%d" N_SPOTS="%d">\n', good_ids(gi), height(tr));
             for si = 1:height(tr)
                 fprintf(fid,'    <Spot SPOT_ID="%d" FRAME="%d" T="%.6f" X="%.6f" Y="%.6f" Z="0.0"/>\n',...
-                    tr.SPOT_ID(si), tr.FRAME(si), tr.FRAME(si)*S.frame_interval, tr.X_um(si), tr.Y_um(si));
+                    tr.SPOT_ID(si), tr.FRAME(si), tt(si), tr.X_um(si), tr.Y_um(si));
             end
             fprintf(fid,'  </Track>\n');
         end
@@ -3068,4 +3211,33 @@ switch lower(char(key))
         rota = {'cyan','orange','purple','yellow','grey'};
         name = rota{mod(max(round(idx),1) - 1, numel(rota)) + 1};
 end
+end
+
+function tdf = xml_track_spots(xdoc)
+% Which spot is in which track, from a tracks XML: one row per (TRACK_ID, SPOT_ID). Empty when the
+% file holds no tracks.
+tnodes = xdoc.getElementsByTagName('Track');
+n_tr = tnodes.getLength();
+tids = []; sids = [];
+for ti = 0:n_tr-1
+    tn  = tnodes.item(ti);
+    tid = str2double(tn.getAttribute('TRACK_ID'));
+    sn  = tn.getElementsByTagName('Spot');
+    for si = 0:sn.getLength()-1
+        tids(end+1,1) = tid; %#ok<AGROW>
+        sids(end+1,1) = str2double(sn.item(si).getAttribute('SPOT_ID')); %#ok<AGROW>
+    end
+end
+if isempty(tids), tdf = table(); return, end
+tdf = table(tids, sids, 'VariableNames', {'TRACK_ID','SPOT_ID'});
+end
+
+function [xx, yy] = pt_polyline(x, y, id)
+% Many tracks as one polyline, sorted by track already: a NaN wherever the track changes.
+x = x(:); y = y(:); id = id(:);
+if isempty(x), xx = nan; yy = nan; return, end
+brk = [false; diff(id) ~= 0];
+pos = (1:numel(x))' + cumsum(brk);
+xx = nan(numel(x) + nnz(brk), 1); yy = xx;
+xx(pos) = x; yy(pos) = y;
 end

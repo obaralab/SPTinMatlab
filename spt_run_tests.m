@@ -12,6 +12,7 @@ function results = spt_run_tests(which)
 % HOW TO CALL IT
 %   spt_run_tests              every test of every tool (about 6 minutes)
 %   spt_run_tests('tool1')     only Tool 1's tests (about 2 minutes)
+%   spt_run_tests('dcspt')     only the dcSPT tool's tests (tool3_dcspt)
 %   spt_run_tests('geo')       only tests whose name contains 'geo'
 %   R = spt_run_tests(...)     also return a table of the results
 %
@@ -33,6 +34,7 @@ switch lower(char(which))
     case 'tool1', keep = contains({ff.folder}, 'tool1_track');
     case 'tool2', keep = contains({ff.folder}, 'tool2_analyze');
     case 'tool3', keep = contains({ff.folder}, 'tool3_contactsites');
+    case 'dcspt', keep = contains({ff.folder}, 'tool3_dcspt');
     otherwise,    keep = contains({ff.name}, which);
 end
 ff = ff(keep);

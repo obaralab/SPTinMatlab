@@ -30,8 +30,17 @@ for kk = 1:numel(keptIdx), newTid(C.rows{keptIdx(kk)}) = kk-1; end   % renumber 
 SPOT=col_(S,'SPOT_ID'); FR=col_(S,'FRAME'); Ts=col_(S,'T_s'); X=col_(S,'X_um'); Y=col_(S,'Y_um');
 Q=col_(S,'QUALITY'); MN=col_(S,'MEAN_INTENSITY'); MX=col_(S,'MAX_INTENSITY'); TO=col_(S,'TOTAL_INTENSITY');
 MD=col_(S,'MITO_DIST_UM'); ER=col_(S,'ER_DIST_UM'); EL=col_(S,'ELONGATION'); OR=col_(S,'ORIENT_DEG');
-% recover frameInterval from T=FR*dt; with no frame to recover it from, config/cs_calib.mat's
-fr1 = FR > 0; if any(fr1), dt = median(Ts(fr1)./FR(fr1)); else, dt = spt_default_calib('').dt_s; end
+% The frame interval and the colour's pages, from the raw <base>_tracks.xml Tool 1 wrote beside the
+% CSV (else its settings file). Working dt back out as median(T/FRAME) was right only while every
+% colour started at t = 0: with an origin t0 it reads dt + t0/FRAME, too large, and the filtered
+% file also lost the record of which pages it was. Older folders with neither file still recover it
+% from the times, now with the origin taken off.
+TB = spt_time_base('cell', tracksDir, base);
+dt = TB.dt_s;
+if ~(isfinite(dt) && dt > 0)
+    fr1 = FR > 0;
+    if any(fr1), dt = median((Ts(fr1) - TB.t0_s) ./ FR(fr1)); else, dt = spt_default_calib('').dt_s; end
+end
 
 % ---- _spots_filtered.csv (every detection) ----
 csv = fullfile(tracksDir, [base '_spots_filtered.csv']);
@@ -53,7 +62,8 @@ clear c1
 xml = fullfile(tracksDir, [base '_tracks_filtered.xml']);
 fid = fopen(xml,'w'); c2 = onCleanup(@() fclose(fid));
 fprintf(fid, '<?xml version="1.0" encoding="UTF-8"?>\n');
-fprintf(fid, '<Tracks nTracks="%d" frameInterval="%.6g" spaceUnit="um" timeUnit="s">\n', numel(keptIdx), dt);
+fprintf(fid, '<Tracks nTracks="%d" frameInterval="%.6g" spaceUnit="um" timeUnit="s"%s>\n', ...
+    numel(keptIdx), dt, spt_time_base('attrs', TB));
 for kk = 1:numel(keptIdx)
     r = C.rows{keptIdx(kk)};
     fprintf(fid, '  <Track TRACK_ID="%d">\n', kk-1);

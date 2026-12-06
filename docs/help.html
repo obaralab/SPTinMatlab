@@ -495,8 +495,11 @@ launch. Avoid Downloads, and avoid spaces in the path if you can.</p>
 ├── run_curate.m
 ├── run_analysis.m
 ├── run_contactsites.m
+├── run_twocolour.m
 ├── tool1_track/
 ├── tool2_analyze/
+├── tool3_contactsites/
+├── tool3_dcspt/
 └── docs/</code></pre>
 <p>If those three <code>run_*.m</code> files are not at the top level, you are looking at the wrong
 folder or one with an extra layer of nesting. <b>Do not rename anything inside</b> — the tools find
@@ -563,7 +566,8 @@ remembered and you can skip this step forever.</div>
 <pre><code>run_track         % Tool 1 — detect and track
 run_curate        % Tool 2 — review the tracks
 run_analysis      % Tool 3 — build the TrackStruct, then QC it
-run_contactsites  % Tool 4 — contact sites and dwell</code></pre>
+run_contactsites  % Tool 4 — contact sites and dwell
+run_twocolour     % or Tool 4 for two tracked colours — dcSPT's pair analyses</code></pre>
 <p><code>run_analyze</code>, the name Tool 4 had when the toolkit had three parts, has been removed:
 use <code>run_contactsites</code>.</p>
 <p>Each tool reads what the previous one wrote, so the order matters. Full walkthroughs are in
@@ -621,6 +625,7 @@ troubleshooting list is in <a href="#trouble">Troubleshooting</a>.</div>
   <tr><td><b>2 · Curate</b></td><td><code>run_curate</code> (<code>spt_curate_app</code>)</td><td>Review every track, repair mislinks, export the curated tracks.</td></tr>
   <tr><td><b>3 · Analysis</b></td><td><code>run_analysis</code></td><td>Build a <b>named</b> <code>TrackStruct</code> (MSD, diffusion, precision) → QC each track → step vectors and bleaching, all in <b>one tab</b>. Reads <code>tracks/</code> on disk, so it does not need Tool 2 open.</td></tr>
   <tr><td><b>4 · Contact Sites</b></td><td><code>run_contactsites</code> (<code>spt_analyze_app</code>)</td><td>Contact-site picking → boundary refine → membership mapping → residence times → cross-condition compare.</td></tr>
+  <tr><td><b>4 · dcSPT</b> (two colours)</td><td><code>run_twocolour</code> (<code>spt_dcspt_app</code>)</td><td>Instead of Contact Sites, for cells tracked in two colours (<code>&lt;cell&gt;__ch1</code>, <code>&lt;cell&gt;__ch2</code>): co-motion against its null → how long pairs stay together → what happened to each pair. Writes <code>analysis/pairs/</code>. Its dcSPT files tab opens projects the dcSPT toolkit wrote (<code>&lt;cell&gt;_c1</code>, <code>&lt;cell&gt;_c2</code>), checks that both toolkits give every frame the same timepoint, and writes dcSPT's two-colour TrackStruct to <code>analysis/dual/TrackStruct_dual.mat</code>.</td></tr>
 </table>
 
 <h2 id="quickstart">Quick start</h2>
