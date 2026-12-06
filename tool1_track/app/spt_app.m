@@ -222,8 +222,8 @@ end
                 c(k).chanTok = tokUsed;      % human-readable, e.g. '_C3'
                 c(k).sptScan = c(k).spt;     % the file the scan found; each colour's stack is derived from it
                 c(k).stripRe = stripRe;      % the regex actually passed to spt_match
-                % thrMode/qualThr left UNSET at init on purpose: un-previewed cells inherit the CURRENT
-                % Detect-tab policy at run time (so "Quality ≥ X" applies to every ticked cell, not just one).
+                % thrMode/qualThr left UNSET at init: a run gives every cell the Detect tab's threshold
+                % setting (resolveDetThr), so "Auto" or "Quality ≥ X" applies to every ticked cell.
             end
             c = dropColourTwins(c);              % two colours in two files: one cell, listed once
             colKey = ''; colUi = struct();       % fresh cells carry no colour's settings yet
@@ -732,11 +732,11 @@ end
         % re-detects on every frame and re-reading the TIFF metadata each time would be felt. The two
         % top-bar fields follow the selection, so they always describe the cell you are looking at.
         spnDiam.Value = getf(c,'diamUm',DEF.diamUm);
-        spnPct.Value  = getf(c,'keepPct',DEF.topPct);
-        ddThrMode.Value = getf(c,'thrMode','pct');
-        spnQual.Value   = getf(c,'qualThr',0);
-        spnAuto.Value   = min(max(getf(c,'autoFalsePct',spnAuto.Value), 0.1), 20);
-        syncThrModeUI(); syncPctButton();   % the button says the Top % this cell runs at
+        % THE THRESHOLD SETTING IS THE TAB'S, NOT THE CELL'S. Its mode and number (Top %, Quality ≥,
+        % Auto's noise %) are one setting for every cell of this colour, and each cell gets its own
+        % threshold from it (resolveDetThr). Opening a cell used to put the tab back to whatever that
+        % cell was last previewed at, so the setting changed as you moved from cell to cell.
+        syncThrModeUI(); syncPctButton();
         sldFrame.Limits = [1 max(detFrameCount(),1)]; syncVidRange();
         sldFrame.Value  = min(max(round(sldFrame.Value),1), dNfr);
         syncFrameNum();
@@ -1305,8 +1305,9 @@ end
             return
         end
         thr = curDetThr(); matched(dCell).thrAbs = thr;
-        matched(dCell).thrMode = ddThrMode.Value; matched(dCell).qualThr = spnQual.Value;   % persist the policy with the cell
-        matched(dCell).autoFalsePct = spnAuto.Value;
+        % and the setting it was measured under: a run reuses thrAbs only under the same one
+        matched(dCell).thrMode = ddThrMode.Value; matched(dCell).qualThr = spnQual.Value;
+        matched(dCell).autoFalsePct = spnAuto.Value; matched(dCell).keepPct = spnPct.Value;
         oD = detOptsFrame(fr); oD.shape = false;          % spots only: no shape measurement
         [imD, multD] = bleedPrev(fr, dLastIm);              % the leak taken out, when "leak" is on
         % Show what detection sees. Drawn raw, a bright leak saturates and the rings in it sit on
@@ -1677,8 +1678,9 @@ end
         uibutton(r1b,'Text','Clear','ButtonPushedFcn',@(s,e) set(eTimes,'Value',''));
 
         % row 2 — project + run + detection readout
-        detTip = ['Detection is NOT re-tuned here — each cell keeps its Detect-tab setting ' ...
-            '(diameter + Top%, stored per cell). Cells never opened in Detect fall back to Top 10%.'];
+        detTip = ['Detection is not re-tuned here. Every cell is detected with the Detect tab''s threshold ' ...
+            'setting (Top %, Quality ≥ or Auto, and its number) and gets its own threshold from it; the ' ...
+            'spot diameter is each cell''s own.'];
         % SEVEN columns, not six: adding a child beyond a uigridlayout's declared size does not
         % error, it silently WRAPS onto a new row — which squashed this whole row to a sliver with
         % the project path unreadable. Every button added here must come with a column.
@@ -1691,12 +1693,10 @@ end
         btR = uibutton(r2,'Text','▶ Run this cell','FontWeight','bold','BackgroundColor',[0.18 0.45 0.70], ...
             'FontColor','w','ButtonPushedFcn',@(s,e) onTrackRun(),'Tooltip',detTip);
         btB = uibutton(r2,'Text','▶▶ Run all ticked','FontWeight','bold','ButtonPushedFcn',@(s,e) onTrackBatch(),'Tooltip',detTip);
-        % An UNAMBIGUOUS batch button. "Run all ticked" honours each cell's own stored threshold,
-        % which is right when you have tuned cells individually and wrong when you have not: a cell
-        % previewed earlier at a different Top % keeps that number, so a 93-cell run can silently
-        % mix policies. This one forces every ticked cell onto the Top % showing right now — it
-        % clears the per-cell resolved thresholds so each re-pools its OWN frames at that
-        % percentage. Same detection POLICY everywhere, a threshold per cell.
+        % Run every ticked cell at the Top % showing right now, switching the tab to Top % first. Since
+        % 2026-12-05 "Run all ticked" also takes the tab's setting for every cell (resolveDetThr); this
+        % one also clears every previewed threshold, so each cell re-pools its OWN frames at that
+        % percentage. Same setting everywhere, a threshold per cell.
         btPct = uibutton(r2,'Text',sprintf('▶▶ Run all @ Top %.3g%%', DEF.topPct),'FontWeight','bold', ...
             'BackgroundColor',[0.20 0.55 0.35],'FontColor','w', ...
             'ButtonPushedFcn',@(s,e) onTrackBatchPct(), ...
@@ -1813,11 +1813,22 @@ end
     function updateTrkDet()   % live readout of the detection setting the current cell will track with
         if isempty(lblTrkDet) || ~isgraphics(lblTrkDet), return; end
         if dCell < 1 || dCell > numel(matched), lblTrkDet.Text = 'det: —'; return; end
-        c = matched(dCell);
-        if isfield(c,'thrAbs') && ~isempty(c.thrAbs), ds = sprintf('thr %s', thrStr(c.thrAbs));
-        elseif strcmpi(getf(c,'thrMode','pct'),'auto'), ds = sprintf('auto ≤ %.3g%% noise', getf(c,'autoFalsePct',1));
-        else, ds = sprintf('Top %.3g%%', getf(c,'keepPct',DEF.topPct)); end
-        lblTrkDet.Text = sprintf('det: %s · %.2g µm', ds, getf(c,'diamUm',DEF.diamUm));
+        u = uiPolicy(); c = resolveDetThr(matched(dCell), u.mode, u.qual, u.pct, u.auto);   % as a run takes it
+        switch c.thrMode
+            case 'qual', ds = sprintf('Q ≥ %.3g', c.qualThr); long = sprintf('quality ≥ %.4g', c.qualThr);
+            case 'auto', ds = sprintf('auto %.3g%%', c.autoFalsePct); long = sprintf('auto, ≤ %.3g%% of spots noise', c.autoFalsePct);
+            otherwise,   ds = sprintf('Top %.3g%%', c.keepPct); long = sprintf('Top %.3g%%', c.keepPct);
+        end
+        if ~strcmp(c.thrMode,'qual')
+            if isfield(c,'thrAbs') && ~isempty(c.thrAbs)
+                ds = sprintf('%s · thr %s', ds, thrStr(c.thrAbs)); long = sprintf('%s; threshold %s, from this cell''s preview', long, thrStr(c.thrAbs));
+            else
+                long = sprintf('%s; the run works out this cell''s threshold from its own frames', long);
+            end
+        end
+        lblTrkDet.Text = ['det: ' ds];
+        lblTrkDet.Tooltip = sprintf(['The next run detects %s with %s, spot diameter %.2g µm. The Detect tab''s ' ...
+            'threshold setting applies to every cell; each gets its own threshold from it.'], c.key, long, getf(c,'diamUm',DEF.diamUm));
     end
 
     function fillTrackList()   % the KEPT tracks, longest first (at most 5000 rows)
@@ -2037,8 +2048,8 @@ end
         % thrAbs, the gates) always hold the CURRENT colour's values - everything else in the app
         % reads them there - and the other colours' wait in .perColour until picked. A colour never
         % picked before starts from the current values with its threshold cleared, so it is pooled
-        % from its own frames. The Detect-tab policy (mode, quality, Top %, diameter) is kept per
-        % colour too, because cells that were never previewed inherit it at run time.
+        % from its own frames. The Detect-tab setting (mode, quality, Top %, diameter) is kept per
+        % colour too, because a run gives it to every cell of that colour.
         changed = false;
         if isempty(trackChans) || i < 1 || i > numel(trackChans), return; end
         c = trackChans(i); newF = colFld(c.key); oldF = colFld(colKey);
@@ -2103,7 +2114,7 @@ end
     function [cel, u] = cellForColour(k, ci)
         % Cell k as colour ci would be run: the current colour is the cell as it stands; another
         % colour gets its stored settings (or the current ones, threshold cleared), its own stack and
-        % its own pages, and its own Detect-tab policy for whatever was never previewed.
+        % its own pages, and its own Detect-tab threshold setting, which every cell of it takes.
         cel = matched(k); u = uiPolicy();
         if ci < 1 || ci > numel(trackChans) || strcmp(colFld(trackChans(ci).key), colFld(colKey)), return; end
         F = colFld(trackChans(ci).key);
@@ -2877,7 +2888,7 @@ end
         cleanupBusy = onCleanup(@() setBusy(false, actor));   % restore even if a cell throws
         tracksDir = fullfile(pdir,'tracks'); prm = gatherPrm(); tAll = tic;
         logLine(sprintf('▶ RUN %d cell(s) · %s -> %s', numel(idxs), runDesc(prm), tracksDir));
-        % the CURRENT Detect-tab threshold policy — inherited by any ticked cell that wasn't previewed
+        % the CURRENT Detect-tab threshold setting — every ticked cell takes it (resolveDetThr)
         uiMode = 'pct'; uiQual = 0; uiPct = DEF.topPct; uiAuto = 1; nFb = 0;
         if ~isempty(spnAuto)   && isgraphics(spnAuto),   uiAuto = spnAuto.Value; end
         if ~isempty(ddThrMode) && isgraphics(ddThrMode), uiMode = ddThrMode.Value; end
@@ -3156,37 +3167,30 @@ end
     end
 
     function cel = resolveDetThr(cel, uiMode, uiQual, uiPct, uiAuto)
-        % Bake the detection-threshold policy for this run. A cell that was PREVIEWED carries its own
-        % thrMode/thrAbs; one that wasn't inherits the current Detect-tab policy — so a threshold set
-        % in the tab applies to every ticked cell, not only the one on screen.
-        mode = getf(cel,'thrMode', uiMode);
-        cel.thrMode = mode;
-        if strcmpi(mode,'qual')
-            qv = getf(cel,'qualThr', uiQual); if ~(qv > 0), qv = uiQual; end
-            cel.qualThr = qv;
-            if qv > 0, cel.thrAbs = qv; else, cel.thrAbs = []; end   % 0 -> unset -> engine MAD fallback
-            return;
+        % Bake the detection threshold for this run. THE SETTING IS THE TAB'S: its mode and number
+        % (Top %, Quality ≥, Auto's noise %) apply to every ticked cell of the colour, whatever a cell
+        % was previewed at before, and each cell gets its OWN threshold from it. A cell keeps the
+        % threshold its preview measured (thrAbs, which spt_process_cell prefers) only when that was
+        % measured under the same mode and number. Otherwise the run works it out from the cell's own
+        % frames: Auto measures the cell's noise (spt_auto_threshold), Top % pools its spots. Quality ≥
+        % is one absolute number, so every cell takes it.
+        %   Until 2026-12-05 a previewed cell kept its OWN mode and number: a cell previewed at Top 50%
+        %   still ran at Top 50% after the tab was switched to Auto, and nothing said so.
+        if nargin < 5 || isempty(uiAuto) || ~(uiAuto > 0), uiAuto = getf(cel,'autoFalsePct',1); end
+        if nargin < 4 || isempty(uiPct) || ~(uiPct > 0), uiPct = getf(cel,'keepPct',DEF.topPct); end
+        was = lower(char(getf(cel,'thrMode','')));
+        switch lower(char(uiMode))
+            case 'qual'
+                cel.thrMode = 'qual'; cel.qualThr = uiQual;
+                if uiQual > 0, cel.thrAbs = uiQual; else, cel.thrAbs = []; end   % 0 -> unset -> engine MAD fallback
+                return
+            case 'auto'
+                mode = 'auto'; same = strcmp(was, 'auto') && abs(getf(cel,'autoFalsePct',NaN) - uiAuto) < 1e-9;
+            otherwise
+                mode = 'pct';  same = strcmp(was, 'pct') && abs(getf(cel,'keepPct',NaN) - uiPct) < 1e-9;
         end
-        % AUTO. A previewed cell carries the threshold the preview measured; any other is measured
-        % by the run itself (spt_process_cell -> spt_auto_threshold) at the tab's target.
-        if strcmpi(mode,'auto')
-            if ~isfield(cel,'thrAbs') || isempty(cel.thrAbs)
-                if nargin >= 5 && ~isempty(uiAuto) && uiAuto > 0, cel.autoFalsePct = uiAuto; end
-            end
-            return;
-        end
-        % TOP-% MODE. Scan seeds keepPct = 6 on every cell, and only PREVIEWING a cell writes the
-        % tab's value onto it. So changing Top % and running the batch used to leave every
-        % un-previewed cell detecting at 6 % — the tab said 10, the run used 6, and nothing said so.
-        % Quality ≥ has always been inherited (above); this makes Top % behave the same way.
-        %
-        % A previewed cell is left alone, exactly as in the qual branch: it carries a resolved
-        % thrAbs, which spt_process_cell prefers over pooling, so its own choice still wins. Having
-        % no thrAbs IS the test for "never previewed" — nothing else distinguishes Scan's seeded 6
-        % from a 6 the user chose.
-        if ~isfield(cel,'thrAbs') || isempty(cel.thrAbs)
-            if nargin >= 4 && ~isempty(uiPct) && uiPct > 0, cel.keepPct = uiPct; end
-        end
+        if ~same, cel.thrAbs = []; end
+        cel.thrMode = mode; cel.keepPct = uiPct; cel.autoFalsePct = uiAuto;
     end
 
     function selectCurateCell(idx)   % point the filter dropdown at a cell and load it

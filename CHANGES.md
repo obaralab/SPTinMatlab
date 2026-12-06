@@ -128,6 +128,14 @@ Now the project says N once, and every tool reads the same page:
   not previewed, and the settings file and `detection_summary.csv` record it. On FFAT_006 with the
   leak subtracted and ridge 2 it shows the even frames' spots at threshold 15.1 as ~21% noise
   (odd: 1.9%), which the spots-per-frame balance between the parities had hidden.
+- **The Detect tab's threshold setting applies to every cell** (2026-12-05). The mode and its number
+  (Top %, Quality ≥, Auto % noise) are what "Run this cell" and "Run all ticked" use for every cell;
+  with two colours, each colour has its own. Each cell still gets its own threshold from its own
+  frames. A previewed cell keeps its previewed threshold only if it was measured under the same mode
+  and number. Before, a cell you had previewed kept its own mode and number: on 250408_VAPB_FFAT_006,
+  previewed once at Top 50 %, the tab was set to Auto, but that cell still ran at Top 50 %. Opening a
+  cell also switched the tab back to that cell's setting; it no longer changes the tab. The Track tab's
+  `det:` readout shows the setting the next run uses. Test: `spt_app_threshold_policy_smoke`.
 - **"thr from" odd or even pools those frames as the run detects them** (`spt_pool_quality`
   `parity`). It used to renumber them 1, 2, 3…, so with the tests "on frames" even and the
   threshold from odd, every other odd frame was ridge-tested: on FFAT_006 the threshold at top 40%

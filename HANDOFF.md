@@ -132,6 +132,26 @@ toolkits can sit on one MATLAB path.
 - **Next:** all five stages of `docs/DUAL_COLOUR_PLAN.md` §7 are built and pushed. Only with the
   user's go-ahead: track 261113 in two colours to try stages A–D on real data.
 
+### The Detect tab's threshold setting applies to every cell — 2026-12-05, after `a7931c5`
+
+- **What the user saw:** on 250408_VAPB_FFAT_006 the Track & filter tab kept no tracks in the dense
+  lower-left, though the Detect tab showed spots there with Auto (% noise).
+- **Why:** that cell had been previewed once at Top 50 %. `resolveDetThr` let a previewed cell keep
+  its own mode and number, so it ran at Top 50 % (thr 11.1), not Auto, and the crowding filter then
+  dropped the dense corner. Opening a cell also set the tab back to that cell's setting.
+- **Now** (`tool1_track/app/spt_app.m`): `resolveDetThr` always takes the tab's mode and number (per
+  colour, through `uiPolicy` / `colUi`). A previewed `thrAbs` is reused only if the preview was
+  measured under the same mode and number; otherwise the run measures it again. `onDetCell` no longer
+  writes the cell's setting into the tab. `drawDetPreview` also stores `keepPct`. `updateTrkDet`
+  shows what the next run uses.
+- **Not changed:** the crowding filter and its cap. The user chose this fix alone, not an automatic
+  crowding rule.
+- **Test:** `tool1_track/tests/spt_app_threshold_policy_smoke.m` (two simulated cells). It fails on
+  `a7931c5`'s app at its first check and passes now.
+- Tool 1's suite after it: 36 passed, 6 skipped, 0 failed. Committed on `main` after `a7931c5` and
+  pushed; written into the `dual-color-tracking` checkout's working tree as before.
+- **Not checked on real data:** FFAT_006 has to be run again in the app, on Auto, to see the effect.
+
 ---
 
 ## 00. Where things stand — 2026-12-04
